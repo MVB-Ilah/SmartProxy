@@ -52,6 +52,8 @@ static partial class Tests
             await Run("helpers", HelperTests);
             Console.WriteLine("Direct / fallback decisions");
             await Run("decisions", DecisionTests);
+            Console.WriteLine("Split DNS (VPN gives an unreachable internal IP)");
+            await Run("splitdns", SplitDnsTests);
             Console.WriteLine("HTTP proxy front end");
             await Run("http", HttpTests);
             Console.WriteLine("SOCKS5 server");
@@ -106,6 +108,9 @@ static partial class Tests
         Core.Forced.Clear();
         Core.Retest = TimeSpan.FromMinutes(30);
         Core.OpenDirect = (h, p) => Core.Connect(h, p, Core.TimeoutMs);
+        Core.Rerouted.Clear();
+        Core.SystemDns = Dns.GetHostAddressesAsync;
+        Core.PublicDns = h => Task.FromResult(new IPAddress[0]); // tests never query the real 1.1.1.1
     }
 
     // ---------------- helpers ----------------
@@ -242,6 +247,95 @@ static partial class Tests
     // Core.Pick with a fresh start; returns whether direct was attempted.
     static Func<string, int, Task<TcpClient>> Spy(List<string> calls, Func<string, int, Task<TcpClient>> inner) =>
         (h, p) => { lock (calls) calls.Add(h); return inner(h, p); };
+
+    // ---------------- split DNS ----------------
+
+    static Func<string, Task<IPAddress[]>> Answers(params string[] ips) => h => Task.FromResult(ips.Select(IPAddress.Parse).ToArray());
+
+    static async Task SplitDnsTests()
+    {
+        foreach (var p in new[] { "10.2.65.167", "172.16.0.1", "172.31.255.255", "192.168.1.1", "fd7a:115c:a1e0::1", "::ffff:10.0.0.1" })
+            Check(Core.IsPrivate(IPAddress.Parse(p)), $"private: {p}");
+        foreach (var p in new[] { "117.6.146.36", "172.32.0.1", "172.15.0.1", "8.8.8.8", "127.0.0.1", "100.64.0.1", "2606:4700::1111" })
+            Check(!Core.IsPrivate(IPAddress.Parse(p)), $"not private: {p}");
+
+        // reply for a.b: CNAME to c.b (pointer-compressed names), then A 117.6.146.36 and A 1.2.3.4
+        var msg = new byte[] { 0x12, 0x34, 0x81, 0x80, 0, 1, 0, 3, 0, 0, 0, 0,
+            1, (byte)'a', 1, (byte)'b', 0, 0, 1, 0, 1,
+            0xC0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 4, 1, (byte)'c', 0xC0, 14,
+            0xC0, 33, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 117, 6, 146, 36,
+            0xC0, 33, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4 };
+        Check(string.Join(",", Core.ParseA(msg).Select(a => a.ToString())) == "117.6.146.36,1.2.3.4", "DNS reply parser: skips CNAME, reads A records");
+        Check(Core.ParseA(new byte[] { 0x12, 0x34, 0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0, 1, (byte)'x', 0, 0, 1, 0, 1 }).Length == 0, "DNS reply parser: NXDOMAIN gives no address");
+
+        var logs = new List<string>();
+        var oldSink = Core.LogSink;
+        Core.LogSink = l => { lock (logs) logs.Add(l); oldSink(l); };
+        try
+        {
+            using (var origin = new Fake(TlsOrHttpEcho))
+            using (var socks = Server.StartSocks("127.0.0.1", 0))
+            using (var proxy = Server.StartClient("127.0.0.1", socks.Port, 0))
+            {
+                // like dangnhap.demozone.vn on the VPN: internal IP times out, the public one answers
+                Reset();
+                var calls = new List<string>();
+                Core.SystemDns = Answers("10.2.65.167");
+                Core.PublicDns = Answers("127.0.0.1");
+                Core.OpenDirect = Spy(calls, (h, p) => h == "intranet.test" ? throw new TimeoutException("connect timeout") : Core.Connect(h, p, Core.TimeoutMs));
+                Check(await ConnectVia(proxy.Port, "intranet.test", origin.Port) == TlsEcho, "internal IP unreachable -> public DNS IP used, page loads");
+                Check(!Core.Blocked.ContainsKey("intranet.test") && Core.Rerouted.ContainsKey("intranet.test"), "rerouted site is remembered, not marked blocked");
+                Check(logs.Any(l => l.Contains("DNS intranet.test: 10.2.65.167") && l.Contains("127.0.0.1")), "reroute is logged with both IPs");
+
+                calls.Clear();
+                Check(await ConnectVia(proxy.Port, "intranet.test", origin.Port) == TlsEcho && calls.SequenceEqual(new[] { "127.0.0.1" }),
+                      "next visit goes straight to the public IP, no wait");
+
+                // the remembered IP stops working: forget it, try again from the start
+                Reset();
+                Core.Rerouted["localhost"] = (IPAddress.Parse("127.0.0.2"), DateTime.UtcNow);
+                calls.Clear();
+                Core.OpenDirect = Spy(calls, (h, p) => h == "127.0.0.2" ? throw new SocketException(10061) : Core.Connect(h, p, Core.TimeoutMs));
+                Check(await ConnectVia(proxy.Port, "localhost", origin.Port) == TlsEcho && !Core.Rerouted.ContainsKey("localhost")
+                      && calls.SequenceEqual(new[] { "127.0.0.2", "localhost" }), "remembered IP fails -> forgotten, normal direct try");
+
+                // a public IP from the machine's DNS is a real block: no public DNS query, straight to tailnet
+                Reset();
+                int publicQueries = 0;
+                Core.SystemDns = Answers("117.6.146.36");
+                Core.PublicDns = h => { publicQueries++; return Answers("1.2.3.4")(h); };
+                Core.OpenDirect = (h, p) => h == "localhost" ? throw new SocketException(10054) : Core.Connect(h, p, Core.TimeoutMs);
+                Check(await ConnectVia(proxy.Port, "localhost", origin.Port) == TlsEcho && publicQueries == 0 && Core.Blocked.ContainsKey("localhost"),
+                      "machine DNS gives a public IP -> no public DNS query, falls back to tailnet");
+
+                // public DNS unreachable (outside DNS blocked) -> tailnet as before
+                Reset();
+                Core.SystemDns = Answers("10.0.0.5");
+                Core.PublicDns = h => Task.FromException<IPAddress[]>(new TimeoutException("DNS timeout"));
+                Core.OpenDirect = (h, p) => h == "localhost" ? throw new SocketException(10054) : Core.Connect(h, p, Core.TimeoutMs);
+                Check(await ConnectVia(proxy.Port, "localhost", origin.Port) == TlsEcho && Core.Blocked.ContainsKey("localhost"),
+                      "public DNS fails -> falls back to tailnet");
+
+                // public DNS gives the same internal answer -> nothing new to try
+                Reset();
+                calls.Clear();
+                Core.SystemDns = Answers("10.0.0.5");
+                Core.PublicDns = Answers("10.0.0.5");
+                Core.OpenDirect = Spy(calls, (h, p) => h == "localhost" ? throw new SocketException(10054) : Core.Connect(h, p, Core.TimeoutMs));
+                Check(await ConnectVia(proxy.Port, "localhost", origin.Port) == TlsEcho && calls.SequenceEqual(new[] { "localhost" }),
+                      "public DNS also gives an internal IP -> not tried, tailnet");
+
+                // an IP literal has no DNS to second-guess
+                Reset();
+                int sysQueries = 0;
+                Core.SystemDns = h => { sysQueries++; return Answers("10.0.0.5")(h); };
+                Core.OpenDirect = (h, p) => throw new SocketException(10054);
+                await ConnectVia(proxy.Port, "127.0.0.1", origin.Port);
+                Check(sysQueries == 0, "IP address target -> no DNS lookups");
+            }
+        }
+        finally { Core.LogSink = oldSink; Reset(); }
+    }
 
     // ---------------- decisions ----------------
 

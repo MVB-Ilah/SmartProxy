@@ -50,6 +50,7 @@ python3 smartproxy.py --serve 100.101.102.103:1080
 
 - Với mỗi trang, app thử đi thẳng trước. Trang bị coi là chặn khi: không kết nối được, bị ngắt kết nối, không trả lời trong 4 giây, hoặc trả về thứ không phải TLS (trang chặn của nhà mạng).
 - Tên miền được phân giải DNS ở máy ở xa, nên kiểu chặn bằng DNS cũng vượt được.
+- **Khi đang bật VPN:** DNS của VPN có thể trả về IP nội bộ (10.x, 172.16–31.x, 192.168.x) mà chính VPN đó không vào được. Khi đi thẳng thất bại và IP là IP nội bộ, app hỏi DNS công cộng 1.1.1.1 rồi thử IP công cộng trước khi đi qua tailnet. Nếu vào được, app nhớ IP đó 30 phút: lần đầu chờ khoảng 4 giây, các lần sau vào ngay. Log ghi dòng `DNS <tên>: <IP nội bộ> ... -> dùng <IP công cộng>`. Bước này không đi qua máy ở xa, nên vẫn chạy khi máy đó đang tắt.
 
 ## Nếu mất mạng sau khi app bị tắt đột ngột
 

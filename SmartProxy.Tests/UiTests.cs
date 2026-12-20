@@ -92,9 +92,10 @@ static partial class Tests
         Reset();
         string root = Path.Combine(Core.Dir, "ui");
         int socksPort = FreePort(), proxyPort = FreePort();
+        var ver = Updates.Show(Version.Parse(FileVersionInfo.GetVersionInfo(exe).FileVersion)); // the exe under test, not this build
         // every app started below asks this fake GitHub, never the real one
         using (var github = new Fake(GitHub(200, "{\"tag_name\":\"v99.0.0\"}")))
-        using (var githubSame = new Fake(GitHub(200, "{\"tag_name\":\"v1.0.0\"}")))
+        using (var githubSame = new Fake(GitHub(200, "{\"tag_name\":\"v" + ver + "\"}")))
         {
         Environment.SetEnvironmentVariable("SMARTPROXY_UPDATE_REPO", "test/SmartProxy");
         Environment.SetEnvironmentVariable("SMARTPROXY_UPDATE_API", "http://127.0.0.1:" + github.Port);
@@ -182,7 +183,7 @@ static partial class Tests
                 // ---- info tab ----
                 client.Select("InfoTab");
                 Check(client.Wait(() => client.El("VersionText") != null && client.El("Sites") == null), "Thông tin tab replaces the main page");
-                Check(client.Text("VersionText") == "Phiên bản 1.0.0", "info: version 1.0.0 shown");
+                Check(client.Text("VersionText") == "Phiên bản " + ver, "info: version " + ver + " shown");
                 Check(client.Value("SettingsPath") == client.Dir.TrimEnd('\\'), "info: settings folder shown");
                 client.Click("CheckUpdateButton");
                 Check(client.Wait(() => client.Text("UpdateStatus").Contains("Có phiên bản mới: 99.0.0") && client.El("DownloadButton") != null),
@@ -303,7 +304,7 @@ static partial class Tests
 
                 bad.Select("InfoTab");
                 bad.Click("CheckUpdateButton");
-                Check(bad.Wait(() => bad.Text("UpdateStatus") == "Bạn đang dùng phiên bản mới nhất (1.0.0)." && bad.El("DownloadButton") == null),
+                Check(bad.Wait(() => bad.Text("UpdateStatus") == "Bạn đang dùng phiên bản mới nhất (" + ver + ")." && bad.El("DownloadButton") == null),
                       "info: same version on GitHub -> 'mới nhất', no download button");
             }
 

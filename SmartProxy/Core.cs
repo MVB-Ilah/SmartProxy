@@ -25,6 +25,10 @@ namespace SmartProxy
         public static readonly ConcurrentDictionary<string, byte> Forced = new ConcurrentDictionary<string, byte>(); // a set
         public static Action<string> LogSink = Console.WriteLine;  // the GUI swaps this out
         internal static Func<string, int, Task<TcpClient>> OpenDirect = (h, p) => Connect(h, p, TimeoutMs); // test hook
+        // A VPN's DNS may answer with an internal IP that this VPN can't reach; the public answer often works.
+        public static readonly ConcurrentDictionary<string, (IPAddress ip, DateTime when)> Rerouted = new ConcurrentDictionary<string, (IPAddress, DateTime)>();
+        internal static Func<string, Task<IPAddress[]>> SystemDns = Dns.GetHostAddressesAsync;              // test hook
+        internal static Func<string, Task<IPAddress[]>> PublicDns = h => QueryA(h, "1.1.1.1", 2000);        // test hook
         internal static string SocksHost;
         internal static int SocksPort;
         static readonly object saveLock = new object();
@@ -229,10 +233,92 @@ namespace SmartProxy
             catch { c.Close(); throw; }
         }
 
+        // ---------- split DNS (VPN) ----------
+
+        internal static bool IsPrivate(IPAddress ip)
+        {
+            if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+            var b = ip.GetAddressBytes();
+            if (b.Length == 16) return (b[0] & 0xFE) == 0xFC;                                  // fc00::/7
+            return b[0] == 10 || (b[0] == 172 && (b[1] & 0xF0) == 16) || (b[0] == 192 && b[1] == 168);
+        }
+
+        // shortcut: plain UDP to port 53; a network that blocks outside DNS defeats it, DoH would not
+        internal static async Task<IPAddress[]> QueryA(string host, string server, int timeoutMs)
+        {
+            var id = (ushort)new Random().Next(1, 65535);
+            var q = new List<byte> { (byte)(id >> 8), (byte)id, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 }; // recursion desired, 1 question
+            foreach (var label in host.TrimEnd('.').Split('.'))
+            {
+                var b = Encoding.ASCII.GetBytes(label);
+                q.Add((byte)b.Length);
+                q.AddRange(b);
+            }
+            q.AddRange(new byte[] { 0, 0, 1, 0, 1 }); // end of name, type A, class IN
+            using (var u = new UdpClient(server, 53))
+            {
+                await u.SendAsync(q.ToArray(), q.Count);
+                var rt = u.ReceiveAsync();
+                if (await Task.WhenAny(rt, Task.Delay(timeoutMs)) != rt) throw new TimeoutException("DNS timeout");
+                var m = (await rt).Buffer;
+                if (m.Length < 12 || m[0] != q[0] || m[1] != q[1]) throw new IOException("bad DNS reply");
+                return ParseA(m);
+            }
+        }
+
+        internal static IPAddress[] ParseA(byte[] m)
+        {
+            int answers = m[6] << 8 | m[7];
+            int i = SkipName(m, 12) + 4; // the one question: name, type, class
+            var list = new List<IPAddress>();
+            for (int k = 0; k < answers; k++)
+            {
+                i = SkipName(m, i);
+                int type = m[i] << 8 | m[i + 1], len = m[i + 8] << 8 | m[i + 9];
+                i += 10;
+                if (type == 1 && len == 4) list.Add(new IPAddress(Slice(m, i, 4)));
+                i += len;
+            }
+            return list.ToArray();
+        }
+
+        static int SkipName(byte[] m, int i)
+        {
+            while (m[i] != 0)
+            {
+                if ((m[i] & 0xC0) == 0xC0) return i + 2; // compression pointer ends the name
+                i += m[i] + 1;
+            }
+            return i + 1;
+        }
+
+        // Direct failed: if this machine's DNS gave an internal IP, try the IP public DNS gives instead.
+        static async Task<(TcpClient conn, byte[] reply)?> TryPublicIp(string host, int port, byte[] first)
+        {
+            if (IPAddress.TryParse(host, out _)) return null;
+            try
+            {
+                var mine = await SystemDns(host);
+                if (!mine.Any(IsPrivate)) return null;
+                var pub = (await PublicDns(host)).FirstOrDefault(a => !IsPrivate(a) && !mine.Contains(a));
+                if (pub == null) return null;
+                var r = await TryDirect(pub.ToString(), port, first);
+                Rerouted[host] = (pub, DateTime.UtcNow);
+                Log($"DNS {host}: {mine.First(IsPrivate)} (DNS máy/VPN) không vào được -> dùng {pub} (DNS công cộng)");
+                return r;
+            }
+            catch { return null; }
+        }
+
         internal static async Task<(TcpClient conn, byte[] reply)> Pick(string host, int port, byte[] first)
         {
             if (!IsForced(host) && (!Blocked.TryGetValue(host, out var when) || DateTime.UtcNow - when > Retest))
             {
+                if (Rerouted.TryGetValue(host, out var alt) && DateTime.UtcNow - alt.when < Retest)
+                {
+                    try { return await TryDirect(alt.ip.ToString(), port, first); }
+                    catch { Rerouted.TryRemove(host, out _); }
+                }
                 try
                 {
                     var r = await TryDirect(host, port, first);
@@ -241,6 +327,8 @@ namespace SmartProxy
                 }
                 catch (Exception e)
                 {
+                    var viaPublic = await TryPublicIp(host, port, first);
+                    if (viaPublic != null) return viaPublic.Value;
                     bool isNew = !Blocked.ContainsKey(host);
                     Blocked[host] = DateTime.UtcNow;
                     Log($"BLOCKED {host}:{port} ({e.GetType().Name}: {e.Message}) -> via tailnet");
