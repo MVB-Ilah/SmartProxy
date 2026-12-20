@@ -26,10 +26,35 @@ async def bad_origin(r, w):
     w.close()
 
 
+def answers(*ips, calls=None):
+    """Fake DNS lookup that returns these IPs (and counts its calls in the list `calls`)."""
+    async def lookup(host):
+        if calls is not None:
+            calls.append(host)
+        return list(ips)
+    return lookup
+
+
+def failing_direct(*bad, calls=None):
+    """open_direct that refuses the given hosts and connects to anything else."""
+    real = sp.open_direct
+
+    async def direct(host, port):
+        if calls is not None:
+            calls.append(host)
+        if host in bad:
+            raise TimeoutError('connect timeout')
+        return await real(host, port)
+    return direct
+
+
 class SmartProxyTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         sp.blocked.clear()
         sp.forced.clear()
+        sp.rerouted.clear()
+        self.hooks = (sp.open_direct, sp.system_dns, sp.public_dns)
+        sp.public_dns = answers()  # tests never query the real 1.1.1.1
         self.tmp = tempfile.TemporaryDirectory()
         sp.LEARNED_FILE = pathlib.Path(self.tmp.name, 'learned.txt')
         sp.FORCED_FILE = pathlib.Path(self.tmp.name, 'blocked.txt')
@@ -40,6 +65,7 @@ class SmartProxyTest(unittest.IsolatedAsyncioTestCase):
         self.proxy_port = await self.start(sp.handle)
 
     async def asyncTearDown(self):
+        sp.open_direct, sp.system_dns, sp.public_dns = self.hooks
         for s in self.servers:
             s.close()
         self.tmp.cleanup()
@@ -104,6 +130,65 @@ class SmartProxyTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(OSError):
             await sp.try_direct('127.0.0.1', port, b'\x16hello')
 
+    async def test_vpn_internal_ip_unreachable_uses_public_dns(self):
+        # like dangnhap.demozone.vn on the VPN: internal IP times out, the public one answers
+        calls, logs = [], []
+        sp.system_dns = answers('10.2.65.167')
+        sp.public_dns = answers('127.0.0.1')
+        sp.open_direct = failing_direct('intranet.test', calls=calls)
+        real_log, sp.on_log = sp.on_log, logs.append
+        try:
+            self.assertEqual(await self.connect_via_proxy('intranet.test'), b'\x16\x16hello')
+        finally:
+            sp.on_log = real_log
+        self.assertNotIn('intranet.test', sp.blocked)
+        self.assertEqual(sp.rerouted['intranet.test'][0], '127.0.0.1')
+        self.assertTrue(any('DNS intranet.test: 10.2.65.167' in l and '127.0.0.1' in l for l in logs))
+        calls.clear()
+        self.assertEqual(await self.connect_via_proxy('intranet.test'), b'\x16\x16hello')
+        self.assertEqual(calls, ['127.0.0.1'])  # next visit: straight to the public IP, no wait
+
+    async def test_remembered_ip_that_fails_is_forgotten(self):
+        calls = []
+        sp.rerouted['localhost'] = ('127.0.0.2', time.time())
+        sp.open_direct = failing_direct('127.0.0.2', calls=calls)
+        self.assertEqual(await self.connect_via_proxy('localhost'), b'\x16\x16hello')
+        self.assertNotIn('localhost', sp.rerouted)
+        self.assertEqual(calls, ['127.0.0.2', 'localhost'])
+
+    async def test_public_ip_from_machine_dns_is_a_real_block(self):
+        queries = []
+        sp.system_dns = answers('117.6.146.36')
+        sp.public_dns = answers('1.2.3.4', calls=queries)
+        sp.open_direct = failing_direct('localhost')
+        self.assertEqual(await self.connect_via_proxy('localhost'), b'\x16\x16hello')
+        self.assertEqual(queries, [])  # no public DNS query, straight to tailnet
+        self.assertIn('localhost', sp.blocked)
+
+    async def test_public_dns_failing_falls_back_to_tailnet(self):
+        async def timeout(host):
+            raise TimeoutError('DNS timeout')
+        sp.system_dns = answers('10.0.0.5')
+        sp.public_dns = timeout
+        sp.open_direct = failing_direct('localhost')
+        self.assertEqual(await self.connect_via_proxy('localhost'), b'\x16\x16hello')
+        self.assertIn('localhost', sp.blocked)
+
+    async def test_public_dns_with_same_internal_answer_is_not_tried(self):
+        calls = []
+        sp.system_dns = answers('10.0.0.5')
+        sp.public_dns = answers('10.0.0.5')
+        sp.open_direct = failing_direct('localhost', calls=calls)
+        self.assertEqual(await self.connect_via_proxy('localhost'), b'\x16\x16hello')
+        self.assertEqual(calls, ['localhost'])
+
+    async def test_ip_address_target_skips_dns(self):
+        queries = []
+        sp.system_dns = answers('10.0.0.5', calls=queries)
+        sp.open_direct = failing_direct('127.0.0.1')
+        await self.connect_via_proxy('127.0.0.1')
+        self.assertEqual(queries, [])
+
     async def test_plain_http_forces_connection_close(self):
         r, w = await asyncio.open_connection('127.0.0.1', self.proxy_port)
         w.write(f'GET http://127.0.0.1:{self.origin_port}/x HTTP/1.1\r\n'
@@ -127,6 +212,23 @@ class HelpersTest(unittest.TestCase):
         sp.forced.add('example.com')
         self.assertTrue(sp.is_forced('www.Example.com'))
         self.assertFalse(sp.is_forced('notexample.com'))
+
+    def test_is_private(self):
+        for ip in ('10.2.65.167', '172.16.0.1', '172.31.255.255', '192.168.1.1', 'fd7a:115c:a1e0::1', '::ffff:10.0.0.1'):
+            self.assertTrue(sp.is_private(ip), ip)
+        for ip in ('117.6.146.36', '172.32.0.1', '172.15.0.1', '8.8.8.8', '127.0.0.1', '100.64.0.1', '2606:4700::1111'):
+            self.assertFalse(sp.is_private(ip), ip)
+
+    def test_parse_dns_reply(self):
+        # a.b: CNAME to c.b (pointer-compressed names), then A 117.6.146.36 and A 1.2.3.4
+        msg = bytes([0x12, 0x34, 0x81, 0x80, 0, 1, 0, 3, 0, 0, 0, 0,
+                     1, ord('a'), 1, ord('b'), 0, 0, 1, 0, 1,
+                     0xC0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 4, 1, ord('c'), 0xC0, 14,
+                     0xC0, 33, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 117, 6, 146, 36,
+                     0xC0, 33, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4])
+        self.assertEqual(sp.parse_a(msg), ['117.6.146.36', '1.2.3.4'])
+        nxdomain = bytes([0x12, 0x34, 0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0, 1, ord('x'), 0, 0, 1, 0, 1])
+        self.assertEqual(sp.parse_a(nxdomain), [])
 
     def test_hostport(self):
         self.assertEqual(sp.hostport('a.com:8443', 443), ('a.com', 8443))

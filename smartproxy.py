@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import ipaddress
 import pathlib
+import random
 import socket
 import struct
 import sys
@@ -25,6 +26,9 @@ FORCED_FILE = HERE / 'blocked.txt'    # added by hand; always via tailnet
 blocked = {}          # host -> time it was last found blocked
 forced = set()
 SOCKS = None          # (host, port) of the SOCKS5 server
+# A VPN's DNS may answer with an internal IP that this VPN can't reach; the public answer often works.
+rerouted = {}         # host -> (public IP, time it was found to work)
+PRIVATE = [ipaddress.ip_network(n) for n in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7')]
 on_log = lambda line: print(line, flush=True)  # the GUI swaps this out
 _save_lock = threading.Lock()
 
@@ -123,8 +127,90 @@ async def try_direct(host, port, first):
         raise
 
 
+def is_private(ip):
+    ip = ipaddress.ip_address(ip)
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return any(ip in n for n in PRIVATE)
+
+
+def query_a(host, server='1.1.1.1', timeout=2):
+    # shortcut: plain UDP to port 53; a network that blocks outside DNS defeats it, DoH would not
+    qid = random.randrange(1, 65535)
+    q = struct.pack('>HHHHHH', qid, 0x0100, 1, 0, 0, 0)  # recursion desired, 1 question
+    q += b''.join(bytes([len(l)]) + l for l in host.rstrip('.').encode().split(b'.')) + b'\0'
+    q += struct.pack('>HH', 1, 1)  # type A, class IN
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(timeout)
+        s.sendto(q, (server, 53))
+        m = s.recv(4096)
+    if len(m) < 12 or struct.unpack('>H', m[:2])[0] != qid:
+        raise OSError('bad DNS reply')
+    return parse_a(m)
+
+
+def parse_a(m):
+    answers = struct.unpack('>H', m[6:8])[0]
+    i = skip_name(m, 12) + 4  # the one question: name, type, class
+    ips = []
+    for _ in range(answers):
+        i = skip_name(m, i)
+        rtype, _, _, rlen = struct.unpack('>HHIH', m[i:i + 10])
+        i += 10
+        if rtype == 1 and rlen == 4:
+            ips.append(socket.inet_ntoa(m[i:i + 4]))
+        i += rlen
+    return ips
+
+
+def skip_name(m, i):
+    while m[i]:
+        if m[i] & 0xC0 == 0xC0:
+            return i + 2  # compression pointer ends the name
+        i += m[i] + 1
+    return i + 1
+
+
+async def system_dns(host):
+    infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    return [i[4][0] for i in infos]
+
+
+async def public_dns(host):
+    return await asyncio.to_thread(query_a, host)
+
+
+async def try_public_ip(host, port, first):
+    """Direct failed: if this machine's DNS gave an internal IP, try the IP public DNS gives instead."""
+    try:
+        ipaddress.ip_address(host)
+        return None  # an IP address has no DNS to second-guess
+    except ValueError:
+        pass
+    try:
+        mine = await system_dns(host)
+        internal = [ip for ip in mine if is_private(ip)]
+        if not internal:
+            return None
+        pub = next((ip for ip in await public_dns(host) if not is_private(ip) and ip not in mine), None)
+        if pub is None:
+            return None
+        conn = await try_direct(pub, port, first)
+        rerouted[host] = (pub, time.time())
+        log(f'DNS {host}: {internal[0]} (local/VPN DNS) unreachable -> using {pub} (public DNS)')
+        return conn
+    except Exception:
+        return None
+
+
 async def pick(host, port, first):
     if not is_forced(host) and time.time() - blocked.get(host, 0) > RETEST:
+        alt = rerouted.get(host)
+        if alt and time.time() - alt[1] < RETEST:
+            try:
+                return await try_direct(alt[0], port, first)
+            except Exception:
+                rerouted.pop(host, None)
         try:
             conn = await try_direct(host, port, first)
             if blocked.pop(host, None):
@@ -132,6 +218,9 @@ async def pick(host, port, first):
                 save_learned()
             return conn
         except Exception as e:
+            conn = await try_public_ip(host, port, first)
+            if conn:
+                return conn
             new = host not in blocked
             blocked[host] = time.time()
             log(f'BLOCKED {host}:{port} ({e!r}) -> via tailnet')
