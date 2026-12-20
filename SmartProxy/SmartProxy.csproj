@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- .NET Framework 4.8 (incl. WPF) ships with Windows 10/11, so the exe runs without installing anything. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <!-- only for NotifyIcon: WPF has no tray icon of its own -->
+    <UseWindowsForms>true</UseWindowsForms>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>SmartProxy</AssemblyName>
+    <RootNamespace>SmartProxy</RootNamespace>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <!-- bump for each release; the GitHub release tag must match: v1.0.0 -->
+    <Version>1.0.0</Version>
+    <Product>SmartProxy</Product>
+  </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="app.ico" />
+    <Reference Include="System.Net.Http" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,745 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading.Tasks;
+using Microsoft.Win32;
+using SmartProxy;
+
+static partial class Tests
+{
+    static int passed, failed;
+    static readonly List<string> failures = new List<string>();
+
+    static void Check(bool ok, string name)
+    {
+        Console.WriteLine((ok ? "  ok   " : "  FAIL ") + name);
+        if (ok) passed++; else { failed++; failures.Add(name); }
+    }
+
+    static async Task Run(string name, Func<Task> test)
+    {
+        try { await test(); }
+        catch (Exception e) { Check(false, $"{name} crashed: {e.GetType().Name}: {e.Message}"); }
+    }
+
+    static async Task<int> Main(string[] args)
+    {
+        Core.TimeoutMs = 1000; // fast tests; the app uses 4000
+        Core.SocksTimeoutMs = 5000;
+        // never the real Run key; the env var reaches the exe the UI tests start
+        const string runTestKey = @"Software\SmartProxyTestRun";
+        Environment.SetEnvironmentVariable("SMARTPROXY_RUN_KEY", runTestKey);
+        // set both by hand: AutoStart's static fields may be initialized before the line above runs
+        AutoStart.KeyPath = runTestKey;
+        AutoStart.ApprovedPath = runTestKey + @"\Approved";
+        WinProxy.KeyPath = @"Software\SmartProxyTest";
+        foreach (var p in new[] { AutoStart.KeyPath, AutoStart.ApprovedPath, WinProxy.KeyPath })
+            if (!p.StartsWith(@"Software\SmartProxyTest")) { Console.WriteLine("refusing to run: real registry key " + p); return 2; }
+        Core.Dir = Path.Combine(Path.GetTempPath(), "smartproxy-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Core.Dir);
+        var log = new List<string>();
+        Core.LogSink = l => { lock (log) log.Add(l); };
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            Console.WriteLine("Helpers");
+            await Run("helpers", HelperTests);
+            Console.WriteLine("Direct / fallback decisions");
+            await Run("decisions", DecisionTests);
+            Console.WriteLine("HTTP proxy front end");
+            await Run("http", HttpTests);
+            Console.WriteLine("SOCKS5 server");
+            await Run("socks", SocksTests);
+            Console.WriteLine("Load and data integrity");
+            await Run("load", LoadTests);
+            Console.WriteLine("Lists, files, lifecycle");
+            await Run("files", FileTests);
+            Console.WriteLine("Windows proxy setting (test registry key)");
+            await Run("winproxy", WinProxyTests);
+            Console.WriteLine("Update check (fake GitHub API)");
+            await Run("updates", UpdateTests);
+            int ui = Array.IndexOf(args, "--ui");
+            if (ui >= 0)
+            {
+                Console.WriteLine("App window (UI automation)");
+                await Run("ui", () => UiTests(Path.GetFullPath(args[ui + 1])));
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(Core.Dir, true); } catch { }
+            Registry.CurrentUser.DeleteSubKeyTree(runTestKey, false);
+        }
+        Console.WriteLine($"\n{passed} passed, {failed} failed in {sw.Elapsed.TotalSeconds:F1}s");
+        foreach (var f in failures) Console.WriteLine("  FAILED: " + f);
+        return failed == 0 ? 0 : 1;
+    }
+
+    sealed class Undo : IDisposable
+    {
+        readonly Action undo;
+        public Undo(Action undo) { this.undo = undo; }
+        public void Dispose() => undo();
+    }
+
+    // Makes a folder read-only for the current user, like Program Files for a normal user.
+    static IDisposable DenyWrite(string dir)
+    {
+        var di = new DirectoryInfo(dir);
+        var rule = new System.Security.AccessControl.FileSystemAccessRule(System.Security.Principal.WindowsIdentity.GetCurrent().User,
+            System.Security.AccessControl.FileSystemRights.CreateFiles, System.Security.AccessControl.AccessControlType.Deny);
+        var sec = di.GetAccessControl();
+        sec.AddAccessRule(rule);
+        di.SetAccessControl(sec);
+        return new Undo(() => { var s = di.GetAccessControl(); s.RemoveAccessRule(rule); di.SetAccessControl(s); });
+    }
+
+    static void Reset()
+    {
+        Core.Blocked.Clear();
+        Core.Forced.Clear();
+        Core.Retest = TimeSpan.FromMinutes(30);
+        Core.OpenDirect = (h, p) => Core.Connect(h, p, Core.TimeoutMs);
+    }
+
+    // ---------------- helpers ----------------
+
+    static Task HelperTests()
+    {
+        foreach (var bad in new[] { "0.0.0.0", "8.8.8.8", "192.168.1.5", "abc", "", "100.128.0.1", "100.63.255.255", "::" })
+            Check(Throws<ArgumentException>(() => Core.CheckServeAddr(bad)), $"serve address refuses \"{bad}\"");
+        foreach (var good in new[] { "100.64.0.1", "100.127.255.255", "127.0.0.1", "::1", "fd7a:115c:a1e0::1" })
+            Check(!Throws<Exception>(() => Core.CheckServeAddr(good)), $"serve address allows {good}");
+
+        Reset();
+        Core.Forced["example.com"] = 0;
+        Check(Core.IsForced("example.com"), "forced: exact match");
+        Check(Core.IsForced("a.b.EXAMPLE.com"), "forced: deep subdomain, any case");
+        Check(!Core.IsForced("notexample.com"), "forced: no match on name suffix");
+        Check(!Core.IsForced("example.com.evil.net"), "forced: no match on prefix");
+
+        Check(Core.HostPort("a.com:8443", 443) == ("a.com", 8443), "hostport with port");
+        Check(Core.HostPort("a.com", 443) == ("a.com", 443), "hostport default port");
+        Check(Core.HostPort("[::1]:443", 1) == ("::1", 443), "hostport bracketed IPv6");
+        Check(Core.HostPort("[::1]", 80) == ("::1", 80), "hostport bracketed IPv6, no port");
+        Check(Throws<FormatException>(() => Core.HostPort("a.com:abc", 1)), "hostport rejects non-numeric port");
+        return Task.CompletedTask;
+    }
+
+    static bool Throws<T>(Action a) where T : Exception
+    {
+        try { a(); return false; } catch (T) { return true; } catch { return typeof(T) == typeof(Exception); }
+    }
+
+    static async Task<bool> ThrowsAsync<T>(Func<Task> a) where T : Exception
+    {
+        try { await a(); return false; } catch (T) { return true; } catch { return false; }
+    }
+
+    // ---------------- fake servers ----------------
+
+    sealed class Fake : IDisposable
+    {
+        public readonly TcpListener L;
+        public int Port => ((IPEndPoint)L.LocalEndpoint).Port;
+        public Fake(Func<TcpClient, Task> handler, IPAddress ip = null)
+        {
+            L = new TcpListener(ip ?? IPAddress.Loopback, 0);
+            L.Start();
+            Task.Run(async () =>
+            {
+                while (true)
+                {
+                    TcpClient c;
+                    try { c = await L.AcceptTcpClientAsync(); } catch { return; }
+                    _ = Task.Run(async () => { try { await handler(c); } catch { } finally { c.Close(); } });
+                }
+            });
+        }
+        public void Dispose() => L.Stop();
+    }
+
+    // Answers TLS-looking data with a TLS-looking record, plain data as an HTTP echo.
+    static async Task TlsOrHttpEcho(TcpClient c)
+    {
+        var s = c.GetStream();
+        var buf = new byte[65536];
+        int n = await s.ReadAsync(buf, 0, buf.Length);
+        if (n == 0) return;
+        byte[] reply;
+        if (buf[0] == 0x16) { reply = new byte[n + 1]; reply[0] = 0x16; Buffer.BlockCopy(buf, 0, reply, 1, n); }
+        else
+        {
+            var text = Encoding.ASCII.GetString(buf, 0, n);
+            int need = 0;
+            var m = System.Text.RegularExpressions.Regex.Match(text, @"Content-Length: (\d+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (m.Success) need = int.Parse(m.Groups[1].Value) - (n - text.IndexOf("\r\n\r\n") - 4);
+            while (need > 0) { int r = await s.ReadAsync(buf, 0, buf.Length); if (r == 0) break; text += Encoding.ASCII.GetString(buf, 0, r); need -= r; }
+            reply = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {text.Length}\r\n\r\n{text}");
+        }
+        await s.WriteAsync(reply, 0, reply.Length);
+    }
+
+    static async Task Echo(TcpClient c)
+    {
+        var s = c.GetStream();
+        var buf = new byte[65536];
+        int n;
+        while ((n = await s.ReadAsync(buf, 0, buf.Length)) > 0) await s.WriteAsync(buf, 0, n);
+    }
+
+    static Task Silent(TcpClient c) => Task.Delay(15000); // accepts, never answers
+
+    static async Task ResetAfterHello(TcpClient c)
+    {
+        await c.GetStream().ReadAsync(new byte[1024], 0, 1024);
+        c.Client.LingerState = new LingerOption(true, 0); // close with RST, like a censor box
+        c.Client.Close();
+    }
+
+    static async Task Reply(TcpClient c, byte[] reply)
+    {
+        await c.GetStream().ReadAsync(new byte[1024], 0, 1024);
+        await c.GetStream().WriteAsync(reply, 0, reply.Length);
+    }
+
+    static async Task<string> ReadAll(Stream s, int timeoutMs = 15000)
+    {
+        var ms = new MemoryStream();
+        var buf = new byte[65536];
+        while (true)
+        {
+            var t = s.ReadAsync(buf, 0, buf.Length);
+            if (await Task.WhenAny(t, Task.Delay(timeoutMs)) != t) throw new TimeoutException("test read timed out");
+            int n = await t;
+            if (n == 0) return Encoding.ASCII.GetString(ms.ToArray());
+            ms.Write(buf, 0, n);
+        }
+    }
+
+    static async Task<string> ConnectVia(int proxyPort, string host, int port, bool sendHello = true)
+    {
+        using (var c = new TcpClient("127.0.0.1", proxyPort))
+        {
+            var s = c.GetStream();
+            var req = Encoding.ASCII.GetBytes($"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+            await s.WriteAsync(req, 0, req.Length);
+            if (sendHello) await s.WriteAsync(new byte[] { 0x16, (byte)'h', (byte)'i' }, 0, 3);
+            var all = await ReadAll(s);
+            int i = all.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+            return i < 0 ? all : all.Substring(i + 4);
+        }
+    }
+
+    const string TlsEcho = "\x16\x16hi";
+
+    // Core.Pick with a fresh start; returns whether direct was attempted.
+    static Func<string, int, Task<TcpClient>> Spy(List<string> calls, Func<string, int, Task<TcpClient>> inner) =>
+        (h, p) => { lock (calls) calls.Add(h); return inner(h, p); };
+
+    // ---------------- decisions ----------------
+
+    static async Task DecisionTests()
+    {
+        using (var origin = new Fake(TlsOrHttpEcho))
+        using (var socks = Server.StartSocks("127.0.0.1", 0))
+        using (var proxy = Server.StartClient("127.0.0.1", socks.Port, 0))
+        {
+            Reset();
+            Check(await ConnectVia(proxy.Port, "127.0.0.1", origin.Port) == TlsEcho && Core.Blocked.IsEmpty,
+                  "direct when the site works; nothing marked blocked");
+
+            Reset();
+            Core.OpenDirect = (h, p) => h == "localhost" ? throw new SocketException(10054) : Core.Connect(h, p, Core.TimeoutMs);
+            Check(await ConnectVia(proxy.Port, "localhost", origin.Port) == TlsEcho, "connect reset -> falls back to SOCKS, page still loads");
+            Check(Core.Blocked.ContainsKey("localhost"), "connect reset -> site marked blocked");
+            Check(File.ReadAllText(Core.LearnedFile).Trim() == "localhost", "blocked site written to learned.txt");
+
+            var calls = new List<string>();
+            Core.OpenDirect = Spy(calls, (h, p) => throw new Exception("must not be called"));
+            Check(await ConnectVia(proxy.Port, "localhost", origin.Port) == TlsEcho && calls.Count == 0,
+                  "known-blocked site within 30 min skips the direct try");
+
+            Reset();
+            Core.Blocked["127.0.0.1"] = DateTime.UtcNow.AddHours(-1);
+            Core.SaveLearned();
+            Core.Retest = TimeSpan.FromMinutes(30);
+            Check(await ConnectVia(proxy.Port, "127.0.0.1", origin.Port) == TlsEcho && !Core.Blocked.ContainsKey("127.0.0.1"),
+                  "after 30 min the site is retried directly and unblocked when it works");
+            Check(File.ReadAllText(Core.LearnedFile).Trim() == "", "unblocked site removed from learned.txt");
+
+            Reset();
+            Core.Forced["localhost"] = 0;
+            calls.Clear();
+            Core.OpenDirect = Spy(calls, (h, p) => throw new Exception("must not be called"));
+            Check(await ConnectVia(proxy.Port, "localhost", origin.Port) == TlsEcho && calls.Count == 0,
+                  "forced site goes straight to SOCKS");
+
+            Reset();
+            Core.Forced["example.test"] = 0;
+            calls.Clear();
+            Core.OpenDirect = Spy(calls, (h, p) => throw new Exception("must not be called"));
+            await ConnectVia(proxy.Port, "www.example.test", 443);
+            Check(calls.Count == 0, "forced domain also covers its subdomains");
+        }
+
+        Reset();
+        using (var silent = new Fake(Silent))
+        {
+            var sw = Stopwatch.StartNew();
+            bool timedOut = await ThrowsAsync<TimeoutException>(() => Core.TryDirect("127.0.0.1", silent.Port, new byte[] { 0x16, 1 }));
+            Check(timedOut && sw.ElapsedMilliseconds < Core.TimeoutMs + 1500, $"no TLS reply -> blocked after the timeout ({sw.ElapsedMilliseconds} ms)");
+        }
+        using (var rst = new Fake(ResetAfterHello))
+            Check(await ThrowsAsync<Exception>(() => Core.TryDirect("127.0.0.1", rst.Port, new byte[] { 0x16, 1 })),
+                  "connection reset after the TLS hello -> blocked");
+        using (var page = new Fake(c => Reply(c, Encoding.ASCII.GetBytes("HTTP/1.1 302 Found\r\nLocation: http://block.page/\r\n\r\n"))))
+            Check(await ThrowsAsync<IOException>(() => Core.TryDirect("127.0.0.1", page.Port, new byte[] { 0x16, 1 })),
+                  "ISP block page (HTTP answer to TLS) -> blocked");
+        using (var alert = new Fake(c => Reply(c, new byte[] { 0x15, 3, 3, 0, 2, 2, 40 })))
+        {
+            var (conn, reply) = await Core.TryDirect("127.0.0.1", alert.Port, new byte[] { 0x16, 1 });
+            conn.Close();
+            Check(reply[0] == 0x15, "TLS alert from the real server counts as reachable");
+        }
+        int closedPort = FreePort();
+        var sw2 = Stopwatch.StartNew();
+        Check(await ThrowsAsync<Exception>(() => Core.TryDirect("127.0.0.1", closedPort, new byte[] { 0x16, 1 })),
+              "connection refused -> blocked");
+        using (var plain = new Fake(Silent))
+        {
+            var (conn, reply) = await Core.TryDirect("127.0.0.1", plain.Port, Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\n\r\n"));
+            conn.Close();
+            Check(reply.Length == 0, "plain HTTP is not resent: a slow reply is not treated as blocked");
+        }
+    }
+
+    static int FreePort()
+    {
+        var l = new TcpListener(IPAddress.Loopback, 0);
+        l.Start();
+        int p = ((IPEndPoint)l.LocalEndpoint).Port;
+        l.Stop();
+        return p;
+    }
+
+    // ---------------- HTTP front end ----------------
+
+    static async Task HttpTests()
+    {
+        Reset();
+        using (var origin = new Fake(TlsOrHttpEcho))
+        using (var banner = new Fake(async c =>
+        {
+            var hi = Encoding.ASCII.GetBytes("220 hello\r\n");
+            await c.GetStream().WriteAsync(hi, 0, hi.Length);
+        }))
+        using (var socks = Server.StartSocks("127.0.0.1", 0))
+        using (var proxy = Server.StartClient("127.0.0.1", socks.Port, 0))
+        {
+            using (var c = new TcpClient("127.0.0.1", proxy.Port))
+            {
+                var s = c.GetStream();
+                var req = Encoding.ASCII.GetBytes($"GET http://127.0.0.1:{origin.Port}/x HTTP/1.1\r\nHost: 127.0.0.1\r\nProxy-Connection: keep-alive\r\nKeep-Alive: 300\r\nUser-Agent: test\r\n\r\n");
+                await s.WriteAsync(req, 0, req.Length);
+                var body = await ReadAll(s);
+                Check(body.Contains("Connection: close"), "plain HTTP: adds Connection: close");
+                Check(!body.Contains("Proxy-Connection") && !body.Contains("Keep-Alive"), "plain HTTP: strips proxy/keep-alive headers");
+                Check(body.Contains("User-Agent: test") && body.Contains("GET http://127.0.0.1"), "plain HTTP: keeps the other headers");
+            }
+
+            using (var c = new TcpClient("127.0.0.1", proxy.Port))
+            {
+                var s = c.GetStream();
+                var head = Encoding.ASCII.GetBytes($"POST http://127.0.0.1:{origin.Port}/form HTTP/1.1\r\nHost: x\r\nContent-Length: 20\r\n\r\nfirst-half");
+                await s.WriteAsync(head, 0, head.Length);
+                await Task.Delay(200);
+                var rest = Encoding.ASCII.GetBytes("secondhalf");
+                await s.WriteAsync(rest, 0, rest.Length);
+                var body = await ReadAll(s);
+                Check(body.Contains("first-halfsecondhalf"), "plain HTTP POST: body (sent in two parts) arrives whole");
+            }
+
+            var sw = Stopwatch.StartNew();
+            var got = await ConnectVia(proxy.Port, "127.0.0.1", banner.Port, sendHello: false);
+            Check(got.StartsWith("220 hello"), $"CONNECT where the server speaks first still works ({sw.ElapsedMilliseconds} ms)");
+
+            using (var c = new TcpClient("127.0.0.1", proxy.Port))
+            {
+                var junk = new byte[300];
+                new Random(1).NextBytes(junk);
+                var gs = c.GetStream();
+                await gs.WriteAsync(junk, 0, junk.Length);
+                c.Client.Shutdown(SocketShutdown.Send);
+                string got2;
+                try { got2 = await ReadAll(gs, 5000); } catch (IOException) { got2 = ""; }
+                Check(got2 == "", "garbage request: connection closed");
+            }
+            Check(await ConnectVia(proxy.Port, "127.0.0.1", origin.Port) == TlsEcho, "proxy still works after garbage");
+
+            using (var c = new TcpClient("127.0.0.1", proxy.Port))
+            {
+                var big = Encoding.ASCII.GetBytes("GET http://x/ HTTP/1.1\r\nX: " + new string('a', 70000));
+                var bs = c.GetStream();
+                try { await bs.WriteAsync(big, 0, big.Length); } catch { }
+                string rest;
+                try { rest = await ReadAll(bs, 5000); } catch (IOException) { rest = ""; }
+                Check(rest == "", "header over 64 KB: connection closed");
+            }
+
+            Reset();
+            Core.Forced["localhost"] = 0;
+            int closed = FreePort();
+            var sw3 = Stopwatch.StartNew();
+            var r = await ConnectVia(proxy.Port, "localhost", closed);
+            Check(r == "" && sw3.ElapsedMilliseconds < 15000, "site unreachable even via SOCKS: closes cleanly, no hang");
+
+            Reset();
+            int deadSocks = FreePort();
+            using (var proxy2 = Server.StartClient("127.0.0.1", deadSocks, 0))
+            {
+                Core.Forced["localhost"] = 0;
+                Check(await ConnectVia(proxy2.Port, "localhost", origin.Port) == "", "SOCKS server down: closes cleanly");
+            }
+        }
+    }
+
+    // ---------------- SOCKS server ----------------
+
+    static async Task<byte[]> SocksRequest(int socksPort, byte cmd, byte[] addr, int port)
+    {
+        var c = new TcpClient("127.0.0.1", socksPort);
+        var s = c.GetStream();
+        await s.WriteAsync(new byte[] { 5, 1, 0 }, 0, 3);
+        var auth = new byte[2];
+        await s.ReadAsync(auth, 0, 2);
+        var req = new List<byte> { 5, cmd, 0 };
+        req.AddRange(addr);
+        req.Add((byte)(port >> 8));
+        req.Add((byte)port);
+        await s.WriteAsync(req.ToArray(), 0, req.Count);
+        var rep = new byte[10];
+        int n = 0;
+        while (n < 10) { int r = await s.ReadAsync(rep, n, 10 - n); if (r == 0) break; n += r; }
+        rep = rep.Take(n).ToArray();
+        lastSocks = c;
+        return rep;
+    }
+
+    static TcpClient lastSocks;
+
+    static async Task SocksTests()
+    {
+        Reset();
+        using (var origin = new Fake(TlsOrHttpEcho))
+        using (var origin6 = new Fake(TlsOrHttpEcho, IPAddress.IPv6Loopback))
+        using (var socks = Server.StartSocks("127.0.0.1", 0))
+        {
+            var rep = await SocksRequest(socks.Port, 1, new byte[] { 1, 127, 0, 0, 1 }, origin.Port);
+            Check(rep.Length == 10 && rep[1] == 0, "SOCKS CONNECT by IPv4 address: success");
+            await lastSocks.GetStream().WriteAsync(new byte[] { 0x16, 7 }, 0, 2);
+            var back = new byte[3];
+            await lastSocks.GetStream().ReadAsync(back, 0, 3);
+            Check(back[0] == 0x16 && back[2] == 7, "SOCKS CONNECT by IPv4 address: data flows");
+            lastSocks.Close();
+
+            var v6 = new byte[17];
+            v6[0] = 4;
+            v6[16] = 1; // ::1
+            rep = await SocksRequest(socks.Port, 1, v6, origin6.Port);
+            Check(rep.Length == 10 && rep[1] == 0, "SOCKS CONNECT by IPv6 address: success");
+            lastSocks.Close();
+
+            var name = Encoding.ASCII.GetBytes("localhost");
+            rep = await SocksRequest(socks.Port, 1, new byte[] { 3, (byte)name.Length }.Concat(name).ToArray(), origin.Port);
+            Check(rep.Length == 10 && rep[1] == 0, "SOCKS CONNECT by name (DNS on the server side): success");
+            lastSocks.Close();
+
+            rep = await SocksRequest(socks.Port, 2, new byte[] { 1, 127, 0, 0, 1 }, origin.Port);
+            Check(rep.Length == 10 && rep[1] == 7, "SOCKS BIND is refused (code 7)");
+            lastSocks.Close();
+
+            rep = await SocksRequest(socks.Port, 1, new byte[] { 1, 127, 0, 0, 1 }, FreePort());
+            Check(rep.Length == 10 && rep[1] == 5, "SOCKS to a closed port answers 'refused' (code 5)");
+            lastSocks.Close();
+        }
+
+        using (var needsAuth = new Fake(async c =>
+        {
+            await c.GetStream().ReadAsync(new byte[3], 0, 3);
+            await c.GetStream().WriteAsync(new byte[] { 5, 0xFF }, 0, 2);
+        }))
+        {
+            Core.SocksHost = "127.0.0.1";
+            Core.SocksPort = needsAuth.Port;
+            Check(await ThrowsAsync<IOException>(() => Core.OpenSocks("x.com", 443)), "client gives up on a SOCKS server that wants a password");
+        }
+        using (var mute = new Fake(Silent))
+        {
+            Core.SocksHost = "127.0.0.1";
+            Core.SocksPort = mute.Port;
+            var sw = Stopwatch.StartNew();
+            Check(await ThrowsAsync<TimeoutException>(() => Core.OpenSocks("x.com", 443)) && sw.ElapsedMilliseconds < Core.SocksTimeoutMs + 1500,
+                  "client times out on a SOCKS server that never answers");
+        }
+    }
+
+    // ---------------- load ----------------
+
+    static async Task<bool> RoundTrip(int proxyPort, string host, int port, int size)
+    {
+        using (var c = new TcpClient("127.0.0.1", proxyPort))
+        {
+            var s = c.GetStream();
+            var req = Encoding.ASCII.GetBytes($"CONNECT {host}:{port} HTTP/1.1\r\n\r\n");
+            await s.WriteAsync(req, 0, req.Length);
+            var hdr = new byte[39]; // "HTTP/1.1 200 Connection Established\r\n\r\n"
+            for (int got = 0; got < hdr.Length;) got += await s.ReadAsync(hdr, got, hdr.Length - got);
+            var data = new byte[size];
+            new Random(size).NextBytes(data);
+            data[0] = 0x16; // looks like TLS so the direct check passes
+            var send = s.WriteAsync(data, 0, data.Length);
+            var back = new byte[size];
+            int n = 0;
+            while (n < size)
+            {
+                var t = s.ReadAsync(back, n, size - n);
+                if (await Task.WhenAny(t, Task.Delay(20000)) != t) return false;
+                int r = await t;
+                if (r == 0) return false;
+                n += r;
+            }
+            await send;
+            using (var sha = SHA256.Create())
+                return sha.ComputeHash(data).SequenceEqual(sha.ComputeHash(back));
+        }
+    }
+
+    static async Task LoadTests()
+    {
+        Reset();
+        using (var echo = new Fake(Echo))
+        using (var socks = Server.StartSocks("127.0.0.1", 0))
+        using (var proxy = Server.StartClient("127.0.0.1", socks.Port, 0))
+        {
+            var sw = Stopwatch.StartNew();
+            Check(await RoundTrip(proxy.Port, "127.0.0.1", echo.Port, 8 << 20), $"8 MB direct, byte-for-byte identical ({sw.ElapsedMilliseconds} ms)");
+            Core.Forced["localhost"] = 0;
+            sw.Restart();
+            Check(await RoundTrip(proxy.Port, "localhost", echo.Port, 8 << 20), $"8 MB via SOCKS, byte-for-byte identical ({sw.ElapsedMilliseconds} ms)");
+            Core.Forced.Clear();
+
+            sw.Restart();
+            var direct = await Task.WhenAll(Enumerable.Range(0, 100).Select(_ => RoundTrip(proxy.Port, "127.0.0.1", echo.Port, 64 << 10)));
+            Check(direct.All(x => x), $"100 parallel connections direct: {direct.Count(x => x)}/100 ok ({sw.ElapsedMilliseconds} ms)");
+
+            Core.Forced["127.0.0.1"] = 0;
+            sw.Restart();
+            var viaSocks = await Task.WhenAll(Enumerable.Range(0, 50).Select(_ => RoundTrip(proxy.Port, "127.0.0.1", echo.Port, 64 << 10)));
+            Check(viaSocks.All(x => x), $"50 parallel connections via SOCKS: {viaSocks.Count(x => x)}/50 ok ({sw.ElapsedMilliseconds} ms)");
+            Core.Forced.Clear();
+        }
+    }
+
+    // ---------------- files / lifecycle ----------------
+
+    static async Task FileTests()
+    {
+        Reset();
+        File.WriteAllText(Core.ForcedFile, "# comment\r\n\r\n*.Wild.COM\r\n  spaced.org  # trailing comment\r\nplain.net\r\n");
+        File.WriteAllText(Core.LearnedFile, "learned.one\nLEARNED.TWO\n");
+        Core.LoadLists();
+        Check(Core.Forced.Keys.OrderBy(x => x).SequenceEqual(new[] { "plain.net", "spaced.org", "wild.com" }),
+              "blocked.txt: comments, blanks, *. prefix, case and spaces handled");
+        Check(Core.Blocked.ContainsKey("learned.one") && Core.Blocked.ContainsKey("learned.two"), "learned.txt loaded");
+        Check(Core.Blocked.Values.All(t => (DateTime.UtcNow - t).TotalSeconds < 5), "loaded sites go via tailnet right away (fresh timestamp)");
+
+        Core.SaveForced();
+        Core.Forced.Clear();
+        Core.LoadLists();
+        Check(Core.Forced.Count == 3, "blocked.txt survives a save/load round trip");
+
+        Reset();
+        await Task.WhenAll(Enumerable.Range(0, 50).Select(i => Task.Run(() => { Core.Blocked["h" + i] = DateTime.UtcNow; Core.SaveLearned(); })));
+        Check(File.ReadAllLines(Core.LearnedFile).Length == 50, "50 threads saving learned.txt at once: no errors, file complete");
+
+        Reset();
+        File.Delete(Core.ForcedFile);
+        File.Delete(Core.LearnedFile);
+        Core.LoadLists();
+        Check(Core.Forced.IsEmpty && Core.Blocked.IsEmpty, "missing list files are fine (first run)");
+
+        string okDir = Path.Combine(Core.Dir, "exe-ok"), roDir = Path.Combine(Core.Dir, "exe-ro"), fb = Path.Combine(Core.Dir, "appdata", "SmartProxy");
+        Directory.CreateDirectory(okDir);
+        Directory.CreateDirectory(roDir);
+        Check(Core.PickDir(okDir, fb) == okDir && Directory.GetFiles(okDir).Length == 0 && !Directory.Exists(fb),
+              "writable exe folder is used; the write test leaves no file behind");
+        using (DenyWrite(roDir))
+            Check(Core.PickDir(roDir, fb) == fb && Directory.Exists(fb), "read-only exe folder falls back to AppData (folder created)");
+        Check(!File.Exists(Path.Combine(fb, "blocked.txt")) && !Core.CopiedForced, "no blocked.txt next to the exe: nothing copied, nothing to log");
+
+        string seedDir = Path.Combine(Core.Dir, "exe-seed"), fb2 = Path.Combine(Core.Dir, "appdata2", "SmartProxy");
+        Directory.CreateDirectory(seedDir);
+        File.WriteAllText(Path.Combine(seedDir, "blocked.txt"), "shipped.example\n");
+        using (DenyWrite(seedDir))
+        {
+            Core.PickDir(seedDir, fb2);
+            Check(File.ReadAllText(Path.Combine(fb2, "blocked.txt")) == "shipped.example\n" && Core.CopiedForced,
+                  "blocked.txt next to the exe is copied to AppData and flagged for the log");
+            File.WriteAllText(Path.Combine(fb2, "blocked.txt"), "user.edit\n");
+            Core.PickDir(seedDir, fb2);
+            Check(File.ReadAllText(Path.Combine(fb2, "blocked.txt")) == "user.edit\n" && !Core.CopiedForced,
+                  "next start: the AppData list is kept, not overwritten, no copy logged");
+        }
+
+        var s = Server.StartSocks("127.0.0.1", 0);
+        int port = s.Port;
+        s.Dispose();
+        Check(Throws<SocketException>(() => new TcpClient("127.0.0.1", port)), "stopping releases the port");
+
+        using (var p = Server.StartClient("127.0.0.1", 1, 0))
+            Check(Throws<SocketException>(() => Server.StartClient("127.0.0.1", 1, p.Port).Dispose()), "port already in use: clear error");
+    }
+
+    // ---------------- updates ----------------
+
+    // Answers like api.github.com and keeps each raw request.
+    static Func<TcpClient, Task> GitHub(int code, string body, List<string> requests = null) => async c =>
+    {
+        var s = c.GetStream();
+        var buf = new byte[8192];
+        int n = await s.ReadAsync(buf, 0, buf.Length);
+        if (requests != null) lock (requests) requests.Add(Encoding.ASCII.GetString(buf, 0, n));
+        var b = Encoding.UTF8.GetBytes(body);
+        var head = Encoding.ASCII.GetBytes($"HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {b.Length}\r\nConnection: close\r\n\r\n");
+        await s.WriteAsync(head, 0, head.Length);
+        await s.WriteAsync(b, 0, b.Length);
+    };
+
+    static async Task UpdateTests()
+    {
+        Check(Updates.ParseTag("v1.2.0") == new Version(1, 2, 0, 0) && Updates.ParseTag("1.2") == new Version(1, 2, 0, 0)
+              && Updates.ParseTag("V3") == new Version(3, 0, 0, 0) && Updates.ParseTag(" v1.2.3.4 ") == new Version(1, 2, 3, 4),
+              "tags v1.2.0, 1.2, V3, 1.2.3.4 understood");
+        Check(new[] { "", null, "latest", "v1.2-beta", "1.2.3.4.5", "v" }.All(t => Updates.ParseTag(t) == null), "non-version tags refused");
+        Check(Updates.ParseTag("v1.10.0") > Updates.ParseTag("v1.9.0"), "versions compare as numbers (1.10 > 1.9)");
+        Check(Updates.ParseTag("v1.0") == Updates.ParseTag("1.0.0"), "v1.0 equals 1.0.0 (no false 'new version')");
+        Check(Updates.Show(new Version(1, 2, 0, 0)) == "1.2.0" && Updates.Show(new Version(1, 2, 3, 4)) == "1.2.3.4", "versions shown as 1.2.0");
+        Check(Updates.TagIn("{\"url\":\"x\",\"tag_name\": \"v2.1.0\",\"name\":\"SmartProxy 2.1\"}") == new Version(2, 1, 0, 0), "tag_name read from the GitHub answer");
+
+        string oldRepo = Updates.Repo, oldApi = Updates.ApiBase;
+        var reqs = new List<string>();
+        try
+        {
+            Updates.Repo = "someone/SmartProxy";
+            Check(Updates.Configured && Updates.LatestPage == "https://github.com/someone/SmartProxy/releases/latest"
+                  && Updates.ReleasePage(new Version(1, 2, 0, 0)) == "https://github.com/someone/SmartProxy/releases/tag/v1.2.0", "release page links");
+            using (var gh = new Fake(GitHub(200, "{\"tag_name\":\"v9.8.7\",\"draft\":false}", reqs)))
+            {
+                Updates.ApiBase = "http://127.0.0.1:" + gh.Port;
+                Check(await Updates.Latest() == new Version(9, 8, 7, 0), "latest release read from the API");
+                Check(reqs.Last().StartsWith("GET /repos/someone/SmartProxy/releases/latest HTTP/1.1") && reqs.Last().Contains("User-Agent: SmartProxy"),
+                      "asks /repos/<owner>/<repo>/releases/latest with a User-Agent (GitHub requires one)");
+            }
+            using (var gh = new Fake(GitHub(404, "{\"message\":\"Not Found\"}")))
+            {
+                Updates.ApiBase = "http://127.0.0.1:" + gh.Port;
+                Check(await Updates.Latest() == null, "no release yet (404): 'none', not an error");
+            }
+            using (var gh = new Fake(GitHub(500, "oops")))
+            {
+                Updates.ApiBase = "http://127.0.0.1:" + gh.Port;
+                Check(await ThrowsAsync<System.Net.Http.HttpRequestException>(() => Updates.Latest()), "server error: reported as an error");
+            }
+            using (var gh = new Fake(GitHub(200, "{\"tag_name\":\"nightly\"}")))
+            {
+                Updates.ApiBase = "http://127.0.0.1:" + gh.Port;
+                Check(await ThrowsAsync<FormatException>(() => Updates.Latest()), "tag that is not a version: clear error");
+            }
+            Updates.ApiBase = "http://127.0.0.1:" + FreePort();
+            Check(await ThrowsAsync<Exception>(() => Updates.Latest()), "offline: error, no crash");
+        }
+        finally { Updates.Repo = oldRepo; Updates.ApiBase = oldApi; }
+    }
+
+    // ---------------- WinProxy ----------------
+
+    static Task WinProxyTests()
+    {
+        const string testKey = @"Software\SmartProxyTest";
+        WinProxy.KeyPath = testKey;
+        try
+        {
+            using (var k = Registry.CurrentUser.CreateSubKey(testKey))
+            {
+                k.SetValue("ProxyEnable", 1, RegistryValueKind.DWord);
+                k.SetValue("ProxyServer", "corp-proxy:3128", RegistryValueKind.String);
+                k.DeleteValue("ProxyOverride", false);
+            }
+            var wp = new WinProxy();
+            wp.Set("127.0.0.1:8899");
+            using (var k = Registry.CurrentUser.OpenSubKey(testKey))
+                Check((int)k.GetValue("ProxyEnable") == 1 && (string)k.GetValue("ProxyServer") == "127.0.0.1:8899"
+                      && (string)k.GetValue("ProxyOverride") == "<local>", "Set points Windows at the app");
+            Check(wp.Active, "Set remembers the old setting");
+            wp.Restore();
+            using (var k = Registry.CurrentUser.OpenSubKey(testKey))
+                Check((int)k.GetValue("ProxyEnable") == 1 && (string)k.GetValue("ProxyServer") == "corp-proxy:3128"
+                      && k.GetValue("ProxyOverride") == null, "Restore brings back the user's own proxy exactly (and removes what was added)");
+            Check(!wp.Active, "Restore clears the memory");
+            wp.Restore();
+            Check(true, "Restore twice is harmless");
+
+            using (var k = Registry.CurrentUser.CreateSubKey(testKey)) { k.SetValue("ProxyEnable", 1, RegistryValueKind.DWord); k.SetValue("ProxyServer", "127.0.0.1:8899"); }
+            Check(wp.ClearLeftover("127.0.0.1:8899"), "leftover from a crash is detected");
+            using (var k = Registry.CurrentUser.OpenSubKey(testKey))
+                Check((int)k.GetValue("ProxyEnable") == 0, "leftover proxy is switched off");
+            using (var k = Registry.CurrentUser.CreateSubKey(testKey)) { k.SetValue("ProxyEnable", 1, RegistryValueKind.DWord); k.SetValue("ProxyServer", "corp-proxy:3128"); }
+            Check(!wp.ClearLeftover("127.0.0.1:8899"), "someone else's proxy is never touched");
+
+            const string exeA = @"C:\Tools\Smart Proxy\SmartProxy.exe", exeB = @"D:\other\SmartProxy.exe";
+            Check(!AutoStart.IsOn(exeA), "auto-start: off when nothing is registered");
+            AutoStart.Set(exeA, true);
+            using (var k = Registry.CurrentUser.OpenSubKey(AutoStart.KeyPath))
+                Check((string)k.GetValue("SmartProxy") == "\"" + exeA + "\" --start --tray", "auto-start: quoted path (spaces ok) plus --start --tray");
+            Check(AutoStart.IsOn(exeA) && !AutoStart.IsOn(exeB), "auto-start: on only for the exe it points at (a moved exe shows off)");
+            AutoStart.Set(exeB, true);
+            Check(AutoStart.IsOn(exeB) && !AutoStart.IsOn(exeA), "auto-start: turning it on from the moved exe fixes the path");
+            AutoStart.Set(exeB, false);
+            Check(!AutoStart.IsOn(exeB), "auto-start: turning it off removes the value");
+            AutoStart.Set(exeB, false);
+            Check(true, "auto-start: turning it off twice is harmless");
+
+            // Task Manager's Startup tab: 12 bytes, odd first byte = disabled
+            byte[] tmOff = { 3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8 }, tmOn = new byte[12];
+            tmOn[0] = 2;
+            void approved(string name, byte[] v) { using (var k = Registry.CurrentUser.CreateSubKey(AutoStart.ApprovedPath)) k.SetValue(name, v, RegistryValueKind.Binary); }
+            object approvedValue(string name) { using (var k = Registry.CurrentUser.OpenSubKey(AutoStart.ApprovedPath)) return k?.GetValue(name); }
+            Check(!AutoStart.DisabledInTaskManager(), "Task Manager: nothing recorded counts as enabled");
+            AutoStart.Set(exeA, true);
+            approved("OtherApp", tmOff);
+            approved("SmartProxy", tmOff);
+            Check(AutoStart.Registered(exeA) && AutoStart.DisabledInTaskManager() && !AutoStart.IsOn(exeA), "Task Manager: disabled (03...) shows as off");
+            approved("SmartProxy", tmOn);
+            Check(AutoStart.IsOn(exeA), "Task Manager: enabled again (02...) shows as on");
+            approved("SmartProxy", tmOff);
+            AutoStart.Set(exeA, true);
+            Check(AutoStart.IsOn(exeA) && approvedValue("SmartProxy") == null, "Task Manager: turning it on in the app lifts 'Disabled'");
+            approved("SmartProxy", tmOff);
+            AutoStart.Set(exeA, false);
+            Check(!AutoStart.Registered(exeA) && approvedValue("SmartProxy") == null, "Task Manager: turning it off leaves nothing in either key");
+            Check(approvedValue("OtherApp") is byte[] other && other[0] == 3, "Task Manager: other apps' entries are never touched");
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(testKey, false);
+        }
+        return Task.CompletedTask;
+    }
+}

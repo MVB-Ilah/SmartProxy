@@ -1,0 +1,421 @@
+// Smart proxy core: try each site directly; if it is blocked, send it through a SOCKS5 server
+// on another machine in the tailnet. No UI code here, so the tests can compile this file alone.
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading.Tasks;
+
+namespace SmartProxy
+{
+    public static class Core
+    {
+        public static int TimeoutMs = 4000;                         // direct connect / TLS reply wait before calling it blocked
+        public static TimeSpan Retest = TimeSpan.FromMinutes(30);   // retry a learned-blocked site directly after this
+        public static int SocksTimeoutMs = 12000;                   // SOCKS reply waits for the server's own connect (up to 10 s)
+        public static string Dir = PickDir(AppDomain.CurrentDomain.BaseDirectory,
+            Path.Combine(Environment.GetEnvironmentVariable("APPDATA") ?? Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SmartProxy"));
+        public static string LearnedFile => Path.Combine(Dir, "learned.txt"); // found automatically; retested
+        public static string ForcedFile => Path.Combine(Dir, "blocked.txt");  // added by hand; always via tailnet
+        public static readonly ConcurrentDictionary<string, DateTime> Blocked = new ConcurrentDictionary<string, DateTime>();
+        public static readonly ConcurrentDictionary<string, byte> Forced = new ConcurrentDictionary<string, byte>(); // a set
+        public static Action<string> LogSink = Console.WriteLine;  // the GUI swaps this out
+        internal static Func<string, int, Task<TcpClient>> OpenDirect = (h, p) => Connect(h, p, TimeoutMs); // test hook
+        internal static string SocksHost;
+        internal static int SocksPort;
+        static readonly object saveLock = new object();
+        static readonly Encoding Latin1 = Encoding.GetEncoding("ISO-8859-1");
+
+        public static void Log(string msg) => LogSink(DateTime.Now.ToString("HH:mm:ss ") + msg);
+
+        // Settings live next to the exe (portable); if that folder is read-only (e.g. Program Files), in AppData.
+        internal static bool CopiedForced; // set by PickDir, which runs before any log sink exists; the window logs it
+
+        internal static string PickDir(string exeDir, string fallback)
+        {
+            CopiedForced = false;
+            try
+            {
+                var probe = Path.Combine(exeDir, ".write-test-" + Guid.NewGuid().ToString("N"));
+                File.WriteAllText(probe, "");
+                File.Delete(probe);
+                return exeDir;
+            }
+            catch (Exception e) when (e is UnauthorizedAccessException || e is IOException)
+            {
+                Directory.CreateDirectory(fallback);
+                // a list shipped next to the exe seeds AppData once; never overwrite what the user has there
+                string src = Path.Combine(exeDir, "blocked.txt"), dst = Path.Combine(fallback, "blocked.txt");
+                try { if (File.Exists(src) && !File.Exists(dst)) { File.Copy(src, dst); CopiedForced = true; } }
+                catch (Exception ce) when (ce is UnauthorizedAccessException || ce is IOException) { } // unreadable: start empty
+                return fallback;
+            }
+        }
+
+        // ---------- lists ----------
+
+        static IEnumerable<string> ReadDomains(string path) =>
+            !File.Exists(path) ? Enumerable.Empty<string>() :
+            File.ReadAllLines(path)
+                .Select(l => l.Split('#')[0].Trim().ToLowerInvariant())
+                .Select(l => l.StartsWith("*.") ? l.Substring(2) : l)
+                .Where(l => l.Length > 0);
+
+        public static void LoadLists()
+        {
+            foreach (var h in ReadDomains(ForcedFile)) Forced[h] = 0;
+            foreach (var h in ReadDomains(LearnedFile)) Blocked.TryAdd(h, DateTime.UtcNow); // via tailnet now, retest later
+        }
+
+        public static void SaveLearned()
+        {
+            lock (saveLock) File.WriteAllLines(LearnedFile, Blocked.Keys.OrderBy(h => h));
+        }
+
+        public static void SaveForced()
+        {
+            lock (saveLock)
+                File.WriteAllLines(ForcedFile, new[] { "# Domains that always go via tailnet (subdomains too), one per line." }
+                    .Concat(Forced.Keys.OrderBy(h => h)));
+        }
+
+        public static bool IsForced(string host)
+        {
+            var parts = host.ToLowerInvariant().Split('.');
+            for (int i = 0; i < parts.Length; i++)
+                if (Forced.ContainsKey(string.Join(".", parts, i, parts.Length - i))) return true;
+            return false;
+        }
+
+        public static (string host, int port) HostPort(string s, int defaultPort)
+        {
+            int i = s.LastIndexOf(':');
+            if (i < 0 || s.EndsWith("]")) return (s.Trim('[', ']'), defaultPort);
+            return (s.Substring(0, i).Trim('[', ']'), int.Parse(s.Substring(i + 1)));
+        }
+
+        public static void CheckServeAddr(string host)
+        {
+            // An open SOCKS server on a public IP gets abused within hours: only allow tailnet/loopback.
+            var ok = IPAddress.TryParse(host, out var ip);
+            if (ok)
+            {
+                var b = ip.GetAddressBytes();
+                ok = IPAddress.IsLoopback(ip)
+                     || (b.Length == 4 && b[0] == 100 && (b[1] & 0xC0) == 64)                      // 100.64.0.0/10
+                     || (b.Length == 16 && b[0] == 0xfd && b[1] == 0x7a && b[2] == 0x11 && b[3] == 0x5c
+                         && b[4] == 0xa1 && b[5] == 0xe0);                                         // fd7a:115c:a1e0::/48
+            }
+            if (!ok) throw new ArgumentException($"SOCKS server phải nghe trên IP Tailscale của máy này (100.x.y.z), không phải \"{host}\"");
+        }
+
+        // ---------- network helpers ----------
+
+        internal static async Task<TcpClient> Connect(string host, int port, int timeoutMs)
+        {
+            var c = new TcpClient(AddressFamily.InterNetworkV6);
+            c.Client.DualMode = true; // reach IPv4 and IPv6 sites alike
+            var t = c.ConnectAsync(host, port);
+            if (await Task.WhenAny(t, Task.Delay(timeoutMs)) != t)
+            {
+                c.Close();
+                throw new TimeoutException("connect timeout");
+            }
+            try { await t; }
+            catch { c.Close(); throw; }
+            c.NoDelay = true;
+            return c;
+        }
+
+        static async Task<byte[]> ReadExactly(Stream s, int n)
+        {
+            var buf = new byte[n];
+            for (int got = 0; got < n;)
+            {
+                int r = await s.ReadAsync(buf, got, n - got);
+                if (r == 0) throw new EndOfStreamException();
+                got += r;
+            }
+            return buf;
+        }
+
+        static async Task Pump(Stream from, Stream to)
+        {
+            var buf = new byte[65536];
+            try
+            {
+                int n;
+                while ((n = await from.ReadAsync(buf, 0, buf.Length)) > 0)
+                    await to.WriteAsync(buf, 0, n);
+            }
+            catch { }
+        }
+
+        static int IndexOf(byte[] buf, int len, byte[] pat)
+        {
+            for (int i = 0; i + pat.Length <= len; i++)
+            {
+                int j = 0;
+                while (j < pat.Length && buf[i + j] == pat[j]) j++;
+                if (j == pat.Length) return i;
+            }
+            return -1;
+        }
+
+        static byte[] Slice(byte[] b, int start, int len)
+        {
+            var r = new byte[len];
+            Buffer.BlockCopy(b, start, r, 0, len);
+            return r;
+        }
+
+        // ---------- client side ----------
+
+        internal static async Task<TcpClient> OpenSocks(string host, int port)
+        {
+            var c = await Connect(SocksHost, SocksPort, TimeoutMs);
+            try
+            {
+                var hs = SocksHandshake(c.GetStream(), host, port);
+                if (await Task.WhenAny(hs, Task.Delay(SocksTimeoutMs)) != hs) throw new TimeoutException("SOCKS timeout");
+                await hs;
+                return c;
+            }
+            catch { c.Close(); throw; }
+        }
+
+        static async Task SocksHandshake(NetworkStream s, string host, int port)
+        {
+            await s.WriteAsync(new byte[] { 5, 1, 0 }, 0, 3);
+            var auth = await ReadExactly(s, 2);
+            if (auth[0] != 5 || auth[1] != 0) throw new IOException("SOCKS server refused");
+            var h = Encoding.ASCII.GetBytes(host); // send the name, so DNS is resolved on the unblocked side
+            var req = new List<byte> { 5, 1, 0, 3, (byte)h.Length };
+            req.AddRange(h);
+            req.Add((byte)(port >> 8));
+            req.Add((byte)port);
+            await s.WriteAsync(req.ToArray(), 0, req.Count);
+            var rep = await ReadExactly(s, 4);
+            if (rep[1] != 0) throw new IOException("SOCKS connect failed, code " + rep[1]);
+            int n = rep[3] == 1 ? 4 : rep[3] == 4 ? 16 : (await ReadExactly(s, 1))[0];
+            await ReadExactly(s, n + 2);
+        }
+
+        internal static async Task<(TcpClient conn, byte[] reply)> TryDirect(string host, int port, byte[] first)
+        {
+            var c = await OpenDirect(host, port);
+            var s = c.GetStream();
+            if (first.Length == 0 || first[0] != 0x16)
+            {
+                // not TLS: only a failed connect counts; resending a plain request could submit it twice
+                if (first.Length > 0) await s.WriteAsync(first, 0, first.Length);
+                return (c, new byte[0]);
+            }
+            try
+            {
+                await s.WriteAsync(first, 0, first.Length);
+                var buf = new byte[65536];
+                var rt = s.ReadAsync(buf, 0, buf.Length);
+                if (await Task.WhenAny(rt, Task.Delay(TimeoutMs)) != rt) throw new TimeoutException("no TLS reply");
+                int n = await rt;
+                if (n == 0 || (buf[0] != 0x15 && buf[0] != 0x16)) // a real TLS server answers with a TLS record
+                    throw new IOException(n == 0 ? "closed" : "bad TLS reply");
+                return (c, Slice(buf, 0, n));
+            }
+            catch { c.Close(); throw; }
+        }
+
+        internal static async Task<(TcpClient conn, byte[] reply)> Pick(string host, int port, byte[] first)
+        {
+            if (!IsForced(host) && (!Blocked.TryGetValue(host, out var when) || DateTime.UtcNow - when > Retest))
+            {
+                try
+                {
+                    var r = await TryDirect(host, port, first);
+                    if (Blocked.TryRemove(host, out _)) { Log("UNBLOCKED " + host); SaveLearned(); }
+                    return r;
+                }
+                catch (Exception e)
+                {
+                    bool isNew = !Blocked.ContainsKey(host);
+                    Blocked[host] = DateTime.UtcNow;
+                    Log($"BLOCKED {host}:{port} ({e.GetType().Name}: {e.Message}) -> via tailnet");
+                    if (isNew) SaveLearned();
+                }
+            }
+            var c = await OpenSocks(host, port);
+            if (first.Length > 0) await c.GetStream().WriteAsync(first, 0, first.Length);
+            return (c, new byte[0]);
+        }
+
+        static byte[] ForceClose(byte[] head)
+        {
+            var lines = Latin1.GetString(head).Split(new[] { "\r\n" }, StringSplitOptions.None)
+                .Where(l => !(l.StartsWith("connection:", StringComparison.OrdinalIgnoreCase)
+                              || l.StartsWith("proxy-connection:", StringComparison.OrdinalIgnoreCase)
+                              || l.StartsWith("keep-alive:", StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+            lines.Insert(1, "Connection: close"); // one request per connection, so each one gets its own host check
+            return Latin1.GetBytes(string.Join("\r\n", lines));
+        }
+
+        static async Task<(byte[] head, byte[] extra)> ReadHead(Stream s)
+        {
+            var buf = new byte[65536];
+            var end = new byte[] { 13, 10, 13, 10 };
+            int len = 0;
+            while (true)
+            {
+                int n = await s.ReadAsync(buf, len, buf.Length - len);
+                if (n == 0) throw new EndOfStreamException("client closed");
+                len += n;
+                int i = IndexOf(buf, len, end);
+                if (i >= 0) return (Slice(buf, 0, i + 4), Slice(buf, i + 4, len - i - 4));
+                if (len == buf.Length) throw new IOException("header too large");
+            }
+        }
+
+        internal static async Task HandleClient(TcpClient client)
+        {
+            string host = "?";
+            TcpClient up = null;
+            try
+            {
+                client.NoDelay = true;
+                var cs = client.GetStream();
+                var headTask = ReadHead(cs);
+                if (await Task.WhenAny(headTask, Task.Delay(30000)) != headTask) return;
+                var (head, extra) = await headTask;
+                var parts = Latin1.GetString(head).Split(new[] { "\r\n" }, StringSplitOptions.None)[0].Split(' ');
+                int port;
+                byte[] first;
+                if (parts[0] == "CONNECT")
+                {
+                    (host, port) = HostPort(parts[1], 443);
+                    var ok = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
+                    await cs.WriteAsync(ok, 0, ok.Length);
+                    first = extra;
+                    // wait for the TLS hello without a pending read (a timed-out read can't be cancelled here)
+                    if (first.Length == 0 && await Task.Run(() => client.Client.Poll(TimeoutMs * 1000, SelectMode.SelectRead)))
+                    {
+                        var buf = new byte[65536];
+                        first = Slice(buf, 0, await cs.ReadAsync(buf, 0, buf.Length));
+                    }
+                }
+                else
+                {
+                    var u = new Uri(parts[1]);
+                    host = u.DnsSafeHost;
+                    port = u.Port;
+                    first = ForceClose(head).Concat(extra).ToArray();
+                }
+                var (conn, reply) = await Pick(host, port, first);
+                up = conn;
+                if (reply.Length > 0) await cs.WriteAsync(reply, 0, reply.Length);
+                var us = up.GetStream();
+                await Task.WhenAny(Pump(cs, us), Pump(us, cs));
+            }
+            catch (Exception e)
+            {
+                Log($"FAIL {host}: {e.Message}");
+            }
+            finally
+            {
+                client.Close();
+                up?.Close();
+            }
+        }
+
+        // ---------- server side (SOCKS5, CONNECT only, no auth: the tailnet is the access control) ----------
+
+        internal static async Task HandleSocks(TcpClient c)
+        {
+            TcpClient up = null;
+            try
+            {
+                var s = c.GetStream();
+                var hello = await ReadExactly(s, 2);
+                await ReadExactly(s, hello[1]);
+                await s.WriteAsync(new byte[] { 5, 0 }, 0, 2);
+                var req = await ReadExactly(s, 4);
+                string host;
+                switch (req[3])
+                {
+                    case 1: host = new IPAddress(await ReadExactly(s, 4)).ToString(); break;
+                    case 3: host = Encoding.ASCII.GetString(await ReadExactly(s, (await ReadExactly(s, 1))[0])); break;
+                    case 4: host = new IPAddress(await ReadExactly(s, 16)).ToString(); break;
+                    default: return;
+                }
+                var pb = await ReadExactly(s, 2);
+                int port = pb[0] << 8 | pb[1];
+                var reply = new byte[] { 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+                if (req[1] != 1) reply[1] = 7; // command not supported
+                else
+                {
+                    try { up = await Connect(host, port, 10000); }
+                    catch { reply[1] = 5; }    // connection refused
+                }
+                await s.WriteAsync(reply, 0, reply.Length);
+                if (up == null) return;
+                Log($"via {host}:{port}");
+                var us = up.GetStream();
+                await Task.WhenAny(Pump(s, us), Pump(us, s));
+            }
+            catch { }
+            finally
+            {
+                c.Close();
+                up?.Close();
+            }
+        }
+    }
+
+    public sealed class Server : IDisposable
+    {
+        readonly TcpListener listener;
+        public int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        Server(IPAddress ip, int port, Func<TcpClient, Task> handler)
+        {
+            listener = new TcpListener(ip, port);
+            listener.Start();
+            AcceptLoop(handler);
+        }
+
+        async void AcceptLoop(Func<TcpClient, Task> handler)
+        {
+            while (true)
+            {
+                TcpClient c;
+                try { c = await listener.AcceptTcpClientAsync(); }
+                catch { return; } // stopped
+                _ = handler(c);
+            }
+        }
+
+        public static Server StartClient(string socksHost, int socksPort, int listenPort)
+        {
+            Core.SocksHost = socksHost;
+            Core.SocksPort = socksPort;
+            Core.LoadLists();
+            var s = new Server(IPAddress.Loopback, listenPort, Core.HandleClient);
+            Core.Log($"proxy on 127.0.0.1:{s.Port}, fallback SOCKS5 {socksHost}:{socksPort}, " +
+                     $"{Core.Forced.Count} forced + {Core.Blocked.Count} learned blocked domains");
+            return s;
+        }
+
+        public static Server StartSocks(string host, int port)
+        {
+            Core.CheckServeAddr(host);
+            var s = new Server(IPAddress.Parse(host), port, Core.HandleSocks);
+            Core.Log($"SOCKS5 server on {host}:{s.Port}");
+            return s;
+        }
+
+        public void Dispose() => listener.Stop();
+    }
+}

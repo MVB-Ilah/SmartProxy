@@ -1,0 +1,360 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+
+namespace SmartProxy
+{
+    public sealed class SiteItem
+    {
+        public string Host { get; set; }
+        public string Kind { get; set; }
+        public bool Forced { get; set; }
+    }
+
+    public partial class MainWindow : Window
+    {
+        readonly ConcurrentQueue<string> logs = new ConcurrentQueue<string>();
+        readonly WinProxy winProxy = new WinProxy();
+        Server running;
+        string shownKey;
+        bool dark;
+        string themeSetting; // "light" / "dark", or null = follow Windows
+
+        static string ConfigFile => System.IO.Path.Combine(Core.Dir, "config.ini");
+
+        readonly Tray tray;
+        WindowState restoreState = WindowState.Normal;
+
+        public MainWindow(bool autostart)
+        {
+            InitializeComponent();
+            tray = new Tray(ShowFromTray, Toggle, Close);
+            StateChanged += (s, e) =>
+            {
+                if (WindowState != WindowState.Minimized) { restoreState = WindowState; return; }
+                Hide(); // minimize = go to the tray; the proxy keeps running
+                tray.TipOnce();
+            };
+            Closed += (s, e) => tray.Dispose();
+            Core.LogSink = logs.Enqueue; // network threads write here; the timer moves it to the UI
+            if (Core.Dir != AppDomain.CurrentDomain.BaseDirectory)
+                Core.Log("Thư mục chứa exe không ghi được, cài đặt lưu tại " + Core.Dir);
+            if (Core.CopiedForced)
+                Core.Log("Đã chép blocked.txt cạnh exe sang " + Core.Dir + " (chỉ lần đầu; từ giờ app dùng bản này)");
+            Core.LoadLists();
+            LoadConfig();
+            OnMode();
+            ApplyTheme(themeSetting == null ? Theme.SystemIsDark() : themeSetting == "dark");
+            SourceInitialized += (s, e) => Theme.SetTitleBar(this, dark);
+
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+            timer.Tick += (s, e) => Poll();
+            timer.Start();
+            Closing += (s, e) => Stop();
+
+            try
+            {
+                if (winProxy.ClearLeftover("127.0.0.1:" + Port.Text.Trim()))
+                    Core.Log("Đã tắt proxy Windows còn sót lại từ lần chạy trước");
+            }
+            catch (Exception ex) { Core.Log("Không đọc được cài đặt proxy Windows: " + ex.Message); }
+            // Checked/Unchecked also cover keyboard and UI Automation, Click does not
+            AutoStartBox.Checked += AutoStart_Changed;
+            AutoStartBox.Unchecked += AutoStart_Changed;
+            RefreshAutoStart();
+            Activated += (s, e) => RefreshAutoStart(); // the user may have changed it in Task Manager meanwhile
+            VersionText.Text = "Phiên bản " + Updates.Show(Updates.Current);
+            SettingsPath.Text = Core.Dir.TrimEnd('\\');
+            if (!Updates.Configured)
+            {
+                UpdateStatus.Text = "Bản này chưa gắn nơi phát hành bản mới.";
+                CheckUpdateButton.IsEnabled = false;
+            }
+            else
+            {
+                UpdateStatus.Text = "Bấm để kiểm tra phiên bản mới trên GitHub.";
+                var updateTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) }; // soon after start, then daily (the app may live in the tray for weeks)
+                updateTimer.Tick += async (s, e) => { updateTimer.Interval = TimeSpan.FromHours(24); await CheckUpdate(silent: true); };
+                updateTimer.Start();
+            }
+            Poll();
+            // not ContentRendered: with --tray the window is never shown
+            if (autostart) Dispatcher.BeginInvoke(new Action(Toggle), DispatcherPriority.ApplicationIdle);
+        }
+
+        static string ExePath => System.Reflection.Assembly.GetEntryAssembly().Location;
+
+        bool syncingAutoStart; // set while the code (not the user) moves the switch
+        bool loggedTaskManagerOff;
+
+        void RefreshAutoStart()
+        {
+            try
+            {
+                bool registered = AutoStart.Registered(ExePath), disabled = AutoStart.DisabledInTaskManager();
+                syncingAutoStart = true;
+                AutoStartBox.IsChecked = registered && !disabled;
+                syncingAutoStart = false;
+                if (registered && disabled && !loggedTaskManagerOff)
+                    Core.Log("Tự chạy khi khởi động đang bị tắt trong Task Manager (tab Khởi động). Bật công tắc để bật lại.");
+                loggedTaskManagerOff = registered && disabled;
+            }
+            catch (Exception ex) { syncingAutoStart = false; Core.Log("Không đọc được cài đặt tự chạy: " + ex.Message); }
+        }
+
+        void AutoStart_Changed(object sender, RoutedEventArgs e)
+        {
+            if (syncingAutoStart) return;
+            bool on = AutoStartBox.IsChecked == true;
+            try
+            {
+                AutoStart.Set(ExePath, on);
+                Core.Log(on ? "Đã bật tự chạy khi khởi động Windows" : "Đã tắt tự chạy khi khởi động Windows");
+            }
+            catch (Exception ex)
+            {
+                syncingAutoStart = true;
+                AutoStartBox.IsChecked = !on;
+                syncingAutoStart = false;
+                MessageBox.Show(this, "Không đổi được cài đặt tự chạy: " + ex.Message, "SmartProxy", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        public void ShowFromTray()
+        {
+            Show();
+            WindowState = restoreState;
+            Activate();
+        }
+
+        void ApplyTheme(bool toDark)
+        {
+            dark = toDark;
+            Theme.Apply(this, dark);
+            ThemeButton.Content = dark ? "\uE706" : "\uE708"; // sun / moon: what a click switches to
+        }
+
+        void Theme_Click(object sender, RoutedEventArgs e)
+        {
+            ApplyTheme(!dark);
+            themeSetting = dark ? "dark" : "light";
+            SaveConfig();
+        }
+
+        void Tab_Changed(object sender, RoutedEventArgs e)
+        {
+            if (InfoPage == null) return; // fires while the XAML is still loading
+            bool info = InfoTab.IsChecked == true;
+            MainPage.Visibility = info ? Visibility.Collapsed : Visibility.Visible;
+            InfoPage.Visibility = info ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        Version newer; // newest release found, if it is newer than this exe
+
+        async void CheckUpdate_Click(object sender, RoutedEventArgs e) => await CheckUpdate(silent: false);
+
+        // silent = the automatic check: errors are not shown (offline, GitHub down...)
+        async Task CheckUpdate(bool silent)
+        {
+            CheckUpdateButton.IsEnabled = false;
+            if (!silent) UpdateStatus.Text = "Đang kiểm tra…";
+            try
+            {
+                var latest = await Updates.Latest();
+                string cur = Updates.Show(Updates.Current);
+                if (latest != null && latest > Updates.Current)
+                {
+                    if (newer != latest) Core.Log("Có phiên bản mới " + Updates.Show(latest) + " (đang dùng " + cur + "). Xem tab Thông tin.");
+                    newer = latest;
+                    UpdateStatus.Text = "Có phiên bản mới: " + Updates.Show(latest) + " (bạn đang dùng " + cur + ").";
+                    DownloadButton.Visibility = UpdateDot.Visibility = Visibility.Visible;
+                }
+                else
+                    UpdateStatus.Text = latest == null ? "Chưa có bản phát hành nào trên GitHub." : "Bạn đang dùng phiên bản mới nhất (" + cur + ").";
+            }
+            catch (Exception ex)
+            {
+                if (!silent)
+                    UpdateStatus.Text = "Không kiểm tra được: " + (ex is TaskCanceledException ? "quá thời gian chờ." : ex.GetBaseException().Message);
+            }
+            finally { CheckUpdateButton.IsEnabled = true; }
+        }
+
+        void Download_Click(object sender, RoutedEventArgs e) =>
+            System.Diagnostics.Process.Start(newer != null ? Updates.ReleasePage(newer) : Updates.LatestPage);
+
+        void Folder_Click(object sender, RoutedEventArgs e) =>
+            System.Diagnostics.Process.Start("explorer.exe", "\"" + Core.Dir.TrimEnd('\\') + "\"");
+
+        void Mode_Changed(object sender, RoutedEventArgs e)
+        {
+            if (AddrLabel != null) OnMode(); // also fires while the XAML is still loading
+        }
+
+        void OnMode()
+        {
+            bool client = ClientMode.IsChecked == true;
+            AddrLabel.Text = client ? "Địa chỉ SOCKS server trong tailnet" : "IP Tailscale của chính máy này : cổng";
+            var vis = client ? Visibility.Visible : Visibility.Collapsed;
+            PortPanel.Visibility = SetProxy.Visibility = ListCard.Visibility = vis;
+            PortColumn.Width = new GridLength(client ? 110 : 0);
+            ListRow.Height = new GridLength(client ? 3 : 0, GridUnitType.Star);
+            ListRow.MinHeight = client ? 150 : 0;
+        }
+
+        void SetRunning(bool on)
+        {
+            ToggleText.Text = on ? "Tắt" : "Bật";
+            ToggleButton.SetResourceReference(BackgroundProperty, on ? "Danger" : "Accent");
+            StatusPill.SetResourceReference(Border.BackgroundProperty, on ? "OnBack" : "OffBack");
+            StatusDot.SetResourceReference(Shape.FillProperty, on ? "OnDot" : "OffDot");
+            StatusText.SetResourceReference(TextBlock.ForegroundProperty, on ? "OnText" : "OffText");
+            StatusText.Text = on ? "Đang chạy" : "Đang tắt";
+            foreach (var c in new Control[] { ClientMode, ServerMode, Addr, Port, SetProxy }) c.IsEnabled = !on;
+            tray.SetRunning(on);
+        }
+
+        void Toggle_Click(object sender, RoutedEventArgs e) => Toggle();
+
+        void Toggle()
+        {
+            if (running != null) { Stop(); return; }
+            try
+            {
+                var (host, p) = Core.HostPort(Addr.Text.Trim(), 1080);
+                if (host.Length == 0) throw new ArgumentException("Hãy nhập địa chỉ.");
+                if (ServerMode.IsChecked == true)
+                    running = Server.StartSocks(host, p);
+                else
+                {
+                    running = Server.StartClient(host, p, int.Parse(Port.Text.Trim()));
+                    if (SetProxy.IsChecked == true)
+                    {
+                        winProxy.Set("127.0.0.1:" + Port.Text.Trim());
+                        Core.Log("Đã đặt proxy Windows");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Stop();
+                if (!IsVisible) ShowFromTray(); // started from the tray menu: the error needs a visible window
+                MessageBox.Show(this, "Không bật được: " + ex.Message, "SmartProxy", MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+            SaveConfig();
+            SetRunning(true);
+        }
+
+        public void Stop()
+        {
+            try
+            {
+                if (winProxy.Active)
+                {
+                    winProxy.Restore();
+                    Core.Log("Đã trả lại proxy Windows như cũ");
+                }
+            }
+            catch (Exception ex) { Core.Log("Không trả lại được proxy Windows: " + ex.Message); }
+            if (running != null)
+            {
+                running.Dispose();
+                running = null;
+                Core.Log("Đã tắt");
+            }
+            SetRunning(false);
+        }
+
+        void NewDomain_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Enter) AddDomain();
+        }
+
+        void Add_Click(object sender, RoutedEventArgs e) => AddDomain();
+
+        void AddDomain()
+        {
+            var d = NewDomain.Text.Trim().ToLowerInvariant();
+            int i = d.IndexOf("://", StringComparison.Ordinal);
+            if (i >= 0) d = d.Substring(i + 3); // accept a pasted URL
+            d = d.Split('/')[0];
+            if (d.StartsWith("*.")) d = d.Substring(2);
+            if (d.Length == 0) return;
+            Core.Forced[d] = 0;
+            Core.SaveForced();
+            NewDomain.Clear();
+            Poll();
+        }
+
+        void Remove_Click(object sender, RoutedEventArgs e)
+        {
+            var host = (string)((Button)sender).Tag;
+            if (Core.Forced.TryRemove(host, out _)) Core.SaveForced();
+            if (Core.Blocked.TryRemove(host, out _)) Core.SaveLearned();
+            Poll();
+        }
+
+        void Poll()
+        {
+            var sb = new StringBuilder();
+            while (logs.TryDequeue(out var line)) sb.Append(line).Append('\n');
+            if (sb.Length > 0)
+            {
+                Log.AppendText(sb.ToString());
+                if (Log.Text.Length > 200000) Log.Text = Log.Text.Substring(Log.Text.Length - 100000); // keep it light
+                Log.ScrollToEnd();
+            }
+
+            var items = Core.Forced.Keys.OrderBy(h => h)
+                .Select(h => new SiteItem { Host = h, Kind = "luôn", Forced = true })
+                .Concat(Core.Blocked.Keys.Where(h => !Core.Forced.ContainsKey(h)).OrderBy(h => h)
+                    .Select(h => new SiteItem { Host = h, Kind = "tự phát hiện" }))
+                .ToList();
+            var key = string.Join("|", items.Select(x => x.Host + x.Kind));
+            if (key == shownKey) return;
+            shownKey = key;
+            Sites.ItemsSource = items;
+            ListCount.Text = items.Count.ToString();
+            EmptyHint.Visibility = items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        void LoadConfig()
+        {
+            if (!File.Exists(ConfigFile)) return;
+            var kv = new Dictionary<string, string>();
+            foreach (var line in File.ReadAllLines(ConfigFile))
+            {
+                var p = line.Split(new[] { '=' }, 2);
+                if (p.Length == 2) kv[p[0].Trim()] = p[1].Trim();
+            }
+            if (kv.TryGetValue("mode", out var m) && m == "server") ServerMode.IsChecked = true;
+            if (kv.TryGetValue("addr", out var a)) Addr.Text = a;
+            if (kv.TryGetValue("port", out var port)) Port.Text = port;
+            if (kv.TryGetValue("setproxy", out var sp)) SetProxy.IsChecked = sp == "1";
+            if (kv.TryGetValue("theme", out var t) && (t == "dark" || t == "light")) themeSetting = t;
+        }
+
+        void SaveConfig()
+        {
+            var lines = new List<string>
+            {
+                "mode=" + (ServerMode.IsChecked == true ? "server" : "client"),
+                "addr=" + Addr.Text.Trim(),
+                "port=" + Port.Text.Trim(),
+                "setproxy=" + (SetProxy.IsChecked == true ? "1" : "0"),
+            };
+            if (themeSetting != null) lines.Add("theme=" + themeSetting);
+            File.WriteAllLines(ConfigFile, lines);
+        }
+    }
+}

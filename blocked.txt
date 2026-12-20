@@ -1,0 +1,3 @@
+# Các domain luôn đi qua tailnet (kể cả subdomain). Mỗi dòng một domain.
+# Không cần ghi trang nào vào đây: app tự phát hiện. Chỉ thêm trang mà app không tự nhận ra.
+# example.com

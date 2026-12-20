@@ -1,2 +1,100 @@
-# SmartProxy
-SmartProxy: tự chuyển hướng trang bị chặn qua Tailscale. Tải bản mới ở mục Releases.
+# SmartProxy: tự chuyển hướng trang bị chặn qua Tailscale
+
+```
+Trình duyệt → SmartProxy (127.0.0.1:8899) ─┬─ đi thẳng nếu được
+                                            └─ bị chặn → SOCKS5 trên máy ở xa (qua Tailscale)
+```
+
+## Dùng
+
+Copy **`dist\SmartProxy.exe`** (khoảng 50 KB) vào một thư mục riêng trên **cả hai máy**, rồi nhấp đúp. Không cần cài gì thêm: app chạy trên .NET Framework 4.8 (giao diện WPF), có sẵn trong Windows 10/11.
+
+**Máy ở xa** (mạng không bị chặn):
+1. Chọn "Máy ở xa (SOCKS server)".
+2. Nhập IP Tailscale của chính máy đó kèm cổng, ví dụ `100.101.102.103:1080`. Xem IP bằng `tailscale ip -4`.
+3. Bấm **Bật**.
+
+**Máy bị chặn**:
+1. Chọn "Máy bị chặn".
+2. Nhập địa chỉ ở trên.
+3. Bấm **Bật**.
+
+Khi bật, app tự đặt proxy cho Windows. Khi bấm Tắt hoặc đóng app, app trả lại cài đặt proxy như cũ.
+
+**Giao diện sáng / tối:** mặc định app theo cài đặt sáng/tối của Windows. Bấm nút mặt trời/mặt trăng ở góc trên để đổi. App ghi nhớ lựa chọn vào `config.ini`.
+
+**Khay hệ thống:** bấm nút thu nhỏ (–) thì cửa sổ ẩn xuống khay hệ thống, proxy vẫn chạy bình thường. Icon có chấm xanh nghĩa là đang chạy. Bấm vào icon để mở lại cửa sổ; chuột phải để Bật/Tắt hoặc Thoát. Windows 11 có thể giấu icon trong mũi tên ^ ở khay: kéo icon ra thanh tác vụ nếu muốn luôn thấy. Mở lại file exe khi app đang ẩn sẽ hiện lại cửa sổ cũ, không mở thêm bản thứ hai. Nút đóng (×) vẫn thoát hẳn app.
+
+**Tự chạy khi khởi động máy:** bật công tắc "Tự chạy khi khởi động Windows" trong app. Mỗi lần đăng nhập Windows, app tự bật proxy và chỉ nằm ở khay hệ thống, không hiện cửa sổ. App ghi vào `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, nên không cần quyền admin. Nếu bạn chuyển exe sang chỗ khác, công tắc sẽ hiện tắt: bật lại là app cập nhật đường dẫn mới. Nếu bạn tắt SmartProxy trong Task Manager (tab Khởi động), công tắc trong app cũng hiện tắt. App đọc lại trạng thái này mỗi khi cửa sổ được mở lên. Bật công tắc trong app sẽ gỡ trạng thái tắt trong Task Manager. Nếu trước đây bạn đã tạo shortcut trong `shell:startup`, hãy xóa shortcut đó đi. Dòng lệnh tương ứng là `SmartProxy.exe --start --tray`.
+
+App chỉ cho phép SOCKS server lắng nghe trên IP Tailscale. Nhờ vậy người ngoài internet không dùng ké được.
+
+## Các file app tạo cạnh SmartProxy.exe
+
+App lưu các file này ngay cạnh file exe, nên bạn có thể mang cả thư mục sang máy khác. Nếu thư mục chứa exe không ghi được (ví dụ `C:\Program Files`), app lưu vào `%APPDATA%\SmartProxy` và ghi vào nhật ký đường dẫn đang dùng. Nếu cạnh exe có sẵn `blocked.txt`, lần đầu app chép file đó sang AppData. Từ lần sau app dùng bản trong AppData và không chép đè nữa. Bấm nút thư mục ở góc trên để mở thư mục app đang lưu trong Explorer.
+
+| File | Nội dung |
+|---|---|
+| `config.ini` | Các ô đã nhập trong app. |
+| `learned.txt` | Trang app **tự phát hiện** bị chặn. Cứ 30 phút app thử đi thẳng lại. Hết bị chặn thì app tự xóa trang khỏi file. |
+| `blocked.txt` | Trang **luôn** đi qua tailnet, kể cả subdomain. Thêm bằng ô "Thêm" trong app, hoặc sửa file. |
+
+## Máy ở xa là Linux (VPS)
+
+File .exe chỉ chạy trên Windows. Trên Linux, dùng bản Python có sẵn. Bản này tương thích với bản C#:
+```
+python3 smartproxy.py --serve 100.101.102.103:1080
+```
+
+## Cách app quyết định
+
+- Với mỗi trang, app thử đi thẳng trước. Trang bị coi là chặn khi: không kết nối được, bị ngắt kết nối, không trả lời trong 4 giây, hoặc trả về thứ không phải TLS (trang chặn của nhà mạng).
+- Tên miền được phân giải DNS ở máy ở xa, nên kiểu chặn bằng DNS cũng vượt được.
+
+## Nếu mất mạng sau khi app bị tắt đột ngột
+
+Nếu app bị tắt đột ngột, Windows có thể vẫn trỏ proxy vào app, nên mất mạng.
+
+Cách sửa:
+- Mở lại app. App tự phát hiện và tắt proxy còn sót lại.
+- Hoặc tự tắt: **Settings → Network & internet → Proxy → Manual proxy setup → Off**.
+
+## Giới hạn
+
+- Trang HTTP thường (không phải HTTPS): app chỉ chuyển hướng khi không kết nối được. App không gửi lại request, để tránh gửi form hai lần.
+- Ứng dụng không dùng proxy hệ thống của Windows (một số game, app desktop) sẽ không đi qua SmartProxy.
+- Nếu nhà mạng làm chậm một trang mà không chặn hẳn, app không phát hiện được. Hãy thêm trang đó vào danh sách "luôn".
+
+## Phát hành bản mới (GitHub Releases)
+
+Các bản phát hành nằm ở mục **Releases** của một repo GitHub. Tab **Thông tin** trong app đọc bản mới nhất từ đó, mỗi khi bạn bấm "Kiểm tra cập nhật", 5 giây sau khi mở app, rồi cứ 24 giờ một lần. Khi có bản mới, app báo trong nhật ký và hiện chấm đỏ trên tab Thông tin. App **không tự tải hay tự thay file**: nút "Mở trang tải bản mới" chỉ mở trang release trong trình duyệt. Mỗi lần kiểm tra, app gửi đến `api.github.com` đúng một request có User-Agent `SmartProxy-update-check`, không gửi kèm dữ liệu gì khác.
+
+**Thiết lập một lần**
+1. Repo công khai đã tạo: https://github.com/MVB-Ilah/SmartProxy (chỉ có README; không bắt buộc đưa mã nguồn lên). Repo phải công khai thì app mới đọc được bản mới mà không cần đăng nhập.
+2. `DefaultRepo` trong `SmartProxy/Updates.cs` đã đặt là `"MVB-Ilah/SmartProxy"`. Nếu để trống, tab Thông tin sẽ ghi "Bản này chưa gắn nơi phát hành bản mới".
+
+**Mỗi lần ra bản mới**
+1. Tăng `<Version>` trong `SmartProxy/SmartProxy.csproj`, ví dụ `1.1.0`.
+2. Build và chạy test (xem mục bên dưới).
+3. Trên GitHub, vào **Releases → Draft a new release**:
+   - Tag phải là `v` cộng đúng phiên bản trong csproj, ví dụ `v1.1.0`.
+   - Đính kèm file `SmartProxy.exe`.
+   - Không đánh dấu pre-release (GitHub không tính pre-release là bản mới nhất).
+   - Bấm **Publish**.
+   - Nếu có GitHub CLI thì dùng lệnh: `gh release create v1.1.0 SmartProxy\bin\Release\net48\SmartProxy.exe --title "SmartProxy 1.1.0" --notes "..."`
+
+Link tải này luôn trỏ tới bản mới nhất, dùng để chia sẻ:
+`https://github.com/MVB-Ilah/SmartProxy/releases/latest/download/SmartProxy.exe`
+
+## Build và test
+
+Cần .NET SDK (bản 6 trở lên):
+```
+dotnet build SmartProxy -c Release              # -> SmartProxy\bin\Release\net48\SmartProxy.exe
+dotnet run --project SmartProxy.Tests -c Release                                                # test lõi (~10 giây)
+dotnet run --project SmartProxy.Tests -c Release -- --ui SmartProxy\bin\Release\net48\SmartProxy.exe   # + test giao diện (~35 giây)
+python -m unittest test_smartproxy -v           # bản Python cho Linux
+```
+
+- Test lõi gồm: quyết định đi thẳng hay đi vòng, các kiểu chặn (reset, timeout, trang chặn, từ chối kết nối), HTTP/CONNECT, SOCKS5 server, truyền 8 MB không sai byte nào, 100 kết nối song song, các file danh sách, và đặt/trả proxy Windows. Phần proxy Windows dùng một khóa registry riêng cho test, không đụng cài đặt thật.
+- Test giao diện mở `SmartProxy.exe` thật rồi bấm nút, nhập ô và kiểm tra trạng thái như người dùng. Công tắc "Tự đặt proxy cho Windows" được tắt trước khi chạy, nên cài đặt mạng thật không bị đổi. Trong lúc chạy đừng dùng chuột hay bàn phím.
