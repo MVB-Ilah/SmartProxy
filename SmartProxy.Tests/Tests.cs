@@ -123,6 +123,15 @@ static partial class Tests
         foreach (var good in new[] { "100.64.0.1", "100.127.255.255", "127.0.0.1", "::1", "fd7a:115c:a1e0::1" })
             Check(!Throws<Exception>(() => Core.CheckServeAddr(good)), $"serve address allows {good}");
 
+        var mine = new[] { "10.1.2.3", "fd7a:115c:a1e0::5", "100.100.1.1", "127.0.0.1" }.Select(IPAddress.Parse).ToArray();
+        Check(Core.ServeHost("100.64.9.9", mine) == "100.100.1.1", "serve host: another machine's tailnet IP -> this machine's own (IPv4 first)");
+        Check(Core.ServeHost("100.100.1.1", mine) == "100.100.1.1", "serve host: own tailnet IP kept");
+        foreach (var keep in new[] { "8.8.8.8", "10.9.9.9", "127.0.0.1", "abc" })
+            Check(Core.ServeHost(keep, mine) == keep, $"serve host: \"{keep}\" left for the safety check");
+        Check(Throws<ArgumentException>(() => Core.ServeHost("100.64.9.9", new[] { IPAddress.Parse("10.1.2.3") })),
+              "serve host: no tailnet IP on this machine -> clear error");
+        Check(Core.LocalIps().Contains(IPAddress.Loopback), "local IPs include loopback");
+
         Reset();
         Core.Forced["example.com"] = 0;
         Check(Core.IsForced("example.com"), "forced: exact match");

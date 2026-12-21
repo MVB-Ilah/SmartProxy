@@ -235,7 +235,15 @@ namespace SmartProxy
                 var (host, p) = Core.HostPort(Addr.Text.Trim(), 1080);
                 if (host.Length == 0) throw new ArgumentException("Hãy nhập địa chỉ.");
                 if (ServerMode.IsChecked == true)
-                    running = Server.StartSocks(host, p);
+                {
+                    var serve = Core.ServeHost(host, Core.LocalIps());
+                    if (serve != host)
+                    {
+                        Core.Log($"{host} là IP Tailscale của máy khác -> dùng IP Tailscale của máy này: {serve}");
+                        Addr.Text = serve + ":" + p;
+                    }
+                    running = Server.StartSocks(serve, p);
+                }
                 else
                 {
                     var (up, bypass) = WinProxy.Current("127.0.0.1:" + Port.Text.Trim()); // read before Set replaces it

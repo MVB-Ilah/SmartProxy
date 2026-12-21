@@ -108,17 +108,32 @@ namespace SmartProxy
         public static void CheckServeAddr(string host)
         {
             // An open SOCKS server on a public IP gets abused within hours: only allow tailnet/loopback.
-            var ok = IPAddress.TryParse(host, out var ip);
-            if (ok)
-            {
-                var b = ip.GetAddressBytes();
-                ok = IPAddress.IsLoopback(ip)
-                     || (b.Length == 4 && b[0] == 100 && (b[1] & 0xC0) == 64)                      // 100.64.0.0/10
-                     || (b.Length == 16 && b[0] == 0xfd && b[1] == 0x7a && b[2] == 0x11 && b[3] == 0x5c
-                         && b[4] == 0xa1 && b[5] == 0xe0);                                         // fd7a:115c:a1e0::/48
-            }
+            var ok = IPAddress.TryParse(host, out var ip) && (IPAddress.IsLoopback(ip) || IsTailnet(ip));
             if (!ok) throw new ArgumentException($"SOCKS server phải nghe trên IP Tailscale của máy này (100.x.y.z), không phải \"{host}\"");
         }
+
+        static bool IsTailnet(IPAddress ip)
+        {
+            var b = ip.GetAddressBytes();
+            return (b.Length == 4 && b[0] == 100 && (b[1] & 0xC0) == 64)                           // 100.64.0.0/10
+                   || (b.Length == 16 && b[0] == 0xfd && b[1] == 0x7a && b[2] == 0x11 && b[3] == 0x5c
+                       && b[4] == 0xa1 && b[5] == 0xe0);                                         // fd7a:115c:a1e0::/48
+        }
+
+        // The remote's tailnet IP is the one the client side uses, so it is easy to type here by mistake:
+        // a tailnet IP of another machine becomes this machine's own. Anything else is left for CheckServeAddr.
+        public static string ServeHost(string host, IEnumerable<IPAddress> mine)
+        {
+            if (!IPAddress.TryParse(host, out var ip) || !IsTailnet(ip) || mine.Contains(ip)) return host;
+            var own = mine.Where(IsTailnet).OrderBy(a => a.AddressFamily == AddressFamily.InterNetwork ? 0 : 1).FirstOrDefault();
+            if (own == null)
+                throw new ArgumentException($"{host} là IP Tailscale của máy khác, còn máy này chưa có IP Tailscale (Tailscale đã bật và đăng nhập chưa?)");
+            return own.ToString();
+        }
+
+        public static IPAddress[] LocalIps() => System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+            .Where(n => n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up)
+            .SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(u => u.Address).ToArray();
 
         // ---------- network helpers ----------
 
