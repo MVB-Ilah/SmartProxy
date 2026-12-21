@@ -249,11 +249,22 @@ namespace SmartProxy
             s = s.Substring(s.IndexOf('=') + 1);
             int k = s.IndexOf("://");
             if (k >= 0) s = s.Substring(k + 3);
-            Upstream = HostPort(s.TrimEnd('/'), 80);
+            var up = HostPort(s.TrimEnd('/'), 80);
+            // a loopback proxy nobody listens on is a leftover (ours on an old port, or a closed tool): no way out there
+            if (IsLoopback(up.host) && !System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties()
+                    .GetActiveTcpListeners().Any(ep => ep.Port == up.port))
+            {
+                Log($"Bỏ qua proxy Windows {server}: không có gì đang chạy ở đó");
+                return;
+            }
+            Upstream = up;
         }
 
+        static bool IsLoopback(string host) =>
+            host.Equals("localhost", StringComparison.OrdinalIgnoreCase) || (IPAddress.TryParse(host, out var ip) && IPAddress.IsLoopback(ip));
+
         // like Windows, loopback never goes through the proxy, listed or not
-        internal static bool Bypassed(string host) => host == "localhost" || (IPAddress.TryParse(host, out var ip) && IPAddress.IsLoopback(ip)) || Bypass.Any(b => b == "<local>" ? !host.Contains(".") && !host.Contains(":")
+        internal static bool Bypassed(string host) => IsLoopback(host) || Bypass.Any(b => b == "<local>" ? !host.Contains(".") && !host.Contains(":")
             : System.Text.RegularExpressions.Regex.IsMatch(host, "^" + System.Text.RegularExpressions.Regex.Escape(b).Replace(@"\*", ".*") + "$",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase));
 

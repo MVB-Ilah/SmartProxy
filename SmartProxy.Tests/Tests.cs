@@ -520,6 +520,14 @@ static partial class Tests
 
                 Core.SetUpstream("socks=127.0.0.1:" + corp.Port, null);
                 Check(Core.Upstream == null, "upstream: socks-only setting is ignored");
+
+                // the app was killed while on port 8899, then started on another port: that dead proxy is no way out
+                Core.SetUpstream("127.0.0.1:" + FreePort(), null);
+                Check(Core.Upstream == null, "upstream: a loopback proxy nobody listens on (a leftover) is ignored");
+                Core.SetUpstream("LOCALHOST:" + FreePort(), null);
+                Check(Core.Upstream == null, "upstream: same for 'localhost', any case");
+                Core.SetUpstream("localhost:" + corp.Port, null);
+                Check(Core.Upstream == ("localhost", corp.Port), "upstream: a live local proxy (e.g. Fiddler) is still used");
             }
         }
 
