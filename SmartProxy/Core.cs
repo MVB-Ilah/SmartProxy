@@ -125,11 +125,21 @@ namespace SmartProxy
         public static string ServeHost(string host, IEnumerable<IPAddress> mine)
         {
             if (!IPAddress.TryParse(host, out var ip) || !IsTailnet(ip) || mine.Contains(ip)) return host;
-            var own = mine.Where(IsTailnet).OrderBy(a => a.AddressFamily == AddressFamily.InterNetwork ? 0 : 1).FirstOrDefault();
+            var own = OwnTailnetIp(mine);
             if (own == null)
                 throw new ArgumentException($"{host} là IP Tailscale của máy khác, còn máy này chưa có IP Tailscale (Tailscale đã bật và đăng nhập chưa?)");
-            return own.ToString();
+            return own;
         }
+
+        // The client must point at the remote machine; this machine's own IP (also easy to type) leads nowhere.
+        public static void CheckSocksTarget(string host, IEnumerable<IPAddress> mine)
+        {
+            if (IPAddress.TryParse(host, out var ip) && !IPAddress.IsLoopback(ip) && mine.Contains(ip))
+                throw new ArgumentException($"{host} là IP của chính máy này. Hãy nhập IP Tailscale của máy ở xa (máy đang chạy chế độ Máy ở xa).");
+        }
+
+        public static string OwnTailnetIp(IEnumerable<IPAddress> mine) =>
+            mine.Where(IsTailnet).OrderBy(a => a.AddressFamily == AddressFamily.InterNetwork ? 0 : 1).FirstOrDefault()?.ToString();
 
         public static IPAddress[] LocalIps() => System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
             .Where(n => n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up)

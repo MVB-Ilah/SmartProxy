@@ -131,6 +131,10 @@ static partial class Tests
         Check(Throws<ArgumentException>(() => Core.ServeHost("100.64.9.9", new[] { IPAddress.Parse("10.1.2.3") })),
               "serve host: no tailnet IP on this machine -> clear error");
         Check(Core.LocalIps().Contains(IPAddress.Loopback), "local IPs include loopback");
+        Check(Throws<ArgumentException>(() => Core.CheckSocksTarget("100.100.1.1", mine)), "client: this machine's own tailnet IP as SOCKS server refused");
+        foreach (var ok in new[] { "100.64.9.9", "127.0.0.1", "my-server" })
+            Check(!Throws<Exception>(() => Core.CheckSocksTarget(ok, mine)), $"client: SOCKS server \"{ok}\" allowed");
+        Check(Core.OwnTailnetIp(mine) == "100.100.1.1" && Core.OwnTailnetIp(new[] { IPAddress.Loopback }) == null, "own tailnet IP: IPv4 first, none -> null");
 
         Reset();
         Core.Forced["example.com"] = 0;

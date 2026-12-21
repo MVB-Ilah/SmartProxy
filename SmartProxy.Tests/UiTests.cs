@@ -103,6 +103,13 @@ static partial class Tests
         using (var server = new App(exe, Path.Combine(root, "server")))
         {
             // ---- remote machine (SOCKS server) ----
+            var ownIp = Core.OwnTailnetIp(Core.LocalIps());
+            server.Type("Addr", "100.64.9.9:1080");
+            server.Select("ServerMode");
+            Check(server.Wait(() => server.Value("Addr") == (ownIp == null ? "" : ownIp + ":1080")),
+                  "server mode fills in this machine's own tailnet IP (" + (ownIp ?? "none here") + ")");
+            server.Select("ClientMode");
+            Check(server.Wait(() => server.Value("Addr") == "100.64.9.9:1080"), "back to client mode: the remote address is still there");
             server.Select("ServerMode");
             Check(server.Wait(() => server.El("Port") == null && server.El("SetProxy") == null && server.El("Sites") == null),
                   "server mode hides port, Windows-proxy switch and site list");
@@ -277,6 +284,16 @@ static partial class Tests
                 bad.Click("ToggleButton");
                 var d = WaitFor(() => bad.Win.FindFirst(TreeScope.Children, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Window)), "empty-address dialog");
                 Check(d != null, "empty address shows an error instead of starting");
+                ((InvokePattern)d.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, "OK"))
+                    .GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+
+                var self = Core.LocalIps().First(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && !System.Net.IPAddress.IsLoopback(a));
+                bad.Type("Addr", self + ":1080");
+                bad.Click("ToggleButton");
+                d = WaitFor(() => bad.Win.FindFirst(TreeScope.Children, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Window)), "own-IP dialog");
+                var selfMsg = string.Join(" ", d.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text))
+                    .Cast<AutomationElement>().Select(e => e.Current.Name));
+                Check(selfMsg.Contains("chính máy này") && selfMsg.Contains(self.ToString()), $"client pointed at this machine's own IP ({self}) refused with a clear message");
                 ((InvokePattern)d.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, "OK"))
                     .GetCurrentPattern(InvokePattern.Pattern)).Invoke();
 

@@ -195,15 +195,30 @@ namespace SmartProxy
         void Folder_Click(object sender, RoutedEventArgs e) =>
             System.Diagnostics.Process.Start("explorer.exe", "\"" + Core.Dir.TrimEnd('\\') + "\"");
 
+        string otherAddr = ""; // the address box is shared: the other mode's value waits here
+
         void Mode_Changed(object sender, RoutedEventArgs e)
         {
-            if (AddrLabel != null) OnMode(); // also fires while the XAML is still loading
+            if (AddrLabel == null) return; // also fires while the XAML is still loading
+            (Addr.Text, otherAddr) = (otherAddr, Addr.Text);
+            OnMode();
         }
 
         void OnMode()
         {
             bool client = ClientMode.IsChecked == true;
-            AddrLabel.Text = client ? "Địa chỉ SOCKS server trong tailnet" : "IP Tailscale của chính máy này : cổng";
+            var own = Core.OwnTailnetIp(Core.LocalIps()); // shown so the two machines' IPs don't get swapped
+            AddrLabel.Text = client ? "IP Tailscale của máy ở xa : cổng" + (own == null ? "" : $"  (máy này là {own}, không nhập IP này)")
+                                    : "IP Tailscale của chính máy này : cổng" + (own == null ? "" : $"  (máy này là {own})");
+            if (!client && own != null)
+            {
+                // server mode listens on this machine: fill in its own tailnet IP unless one of its IPs is there already
+                var text = Addr.Text.Trim();
+                int colon = text.LastIndexOf(':');
+                var host = colon < 0 ? text : text.Substring(0, colon);
+                var port = colon < 0 || !int.TryParse(text.Substring(colon + 1), out var n) ? 1080 : n;
+                if (!(System.Net.IPAddress.TryParse(host, out var ip) && Core.LocalIps().Contains(ip))) Addr.Text = own + ":" + port;
+            }
             var vis = client ? Visibility.Visible : Visibility.Collapsed;
             PortPanel.Visibility = SetProxy.Visibility = ListCard.Visibility = Splitter.Visibility = vis;
             PortColumn.Width = new GridLength(client ? 96 : 0);
@@ -246,6 +261,7 @@ namespace SmartProxy
                 }
                 else
                 {
+                    Core.CheckSocksTarget(host, Core.LocalIps());
                     var (up, bypass) = WinProxy.Current("127.0.0.1:" + Port.Text.Trim()); // read before Set replaces it
                     Core.SetUpstream(up, bypass);
                     if (Core.Upstream != null) Core.Log($"Mạng này ra Internet qua proxy {up}: kết nối thẳng sẽ đi qua proxy đó");
