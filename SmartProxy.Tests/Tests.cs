@@ -54,6 +54,8 @@ static partial class Tests
             await Run("decisions", DecisionTests);
             Console.WriteLine("Split DNS (VPN gives an unreachable internal IP)");
             await Run("splitdns", SplitDnsTests);
+            Console.WriteLine("Finding the remote machine (fake tailscale status)");
+            await Run("find", FindTests);
             Console.WriteLine("HTTP proxy front end");
             await Run("http", HttpTests);
             Console.WriteLine("SOCKS5 server");
@@ -261,6 +263,44 @@ static partial class Tests
     // Core.Pick with a fresh start; returns whether direct was attempted.
     static Func<string, int, Task<TcpClient>> Spy(List<string> calls, Func<string, int, Task<TcpClient>> inner) =>
         (h, p) => { lock (calls) calls.Add(h); return inner(h, p); };
+
+    // ---------------- finding the remote machine ----------------
+
+    static string Status(params (string name, string ip, bool online)[] peers) =>
+        "{\"Self\":{\"HostName\":\"me\",\"TailscaleIPs\":[\"100.100.0.1\"]},\"Peer\":{" + string.Join(",", peers.Select((p, i) =>
+            $"\"nodekey:{i}\":{{\"HostName\":\"{p.name}\",\"TailscaleIPs\":[\"fd7a:115c:a1e0::{i + 1}\",\"{p.ip}\"],\"Online\":{(p.online ? "true" : "false")}}}")) + "}}";
+
+    static async Task FindTests()
+    {
+        var peers = Core.OnlinePeers(Status(("remote", "100.64.0.7", true), ("phone", "100.64.0.8", false)));
+        Check(peers.Count == 1 && peers[0] == ("100.64.0.7", "remote"), "status: online peers only, IPv4 address, host name");
+        Check(Core.OnlinePeers(null).Count == 0 && Core.OnlinePeers("{\"Peer\":null}").Count == 0, "status: Tailscale missing or no peers -> empty");
+        var named = Core.OnlinePeers("{\"Peer\":{\"k\":{\"HostName\":\"PC\",\"DNSName\":\"pc-office.tail1.ts.net.\",\"TailscaleIPs\":[\"100.64.0.9\"],\"Online\":true}}}");
+        Check(named.Count == 1 && named[0].name == "pc-office", "status: tailnet name preferred over the (often duplicated) Windows host name");
+
+        using (var socks = Server.StartSocks("127.0.0.1", 0))
+        using (var echo = new Fake(Echo))
+        {
+            Check(await Core.IsSocksServer("127.0.0.1", socks.Port), "probe: SmartProxy's SOCKS server recognized");
+            Check(!await Core.IsSocksServer("127.0.0.1", echo.Port), "probe: some other service on the port is not");
+            var gone = new TcpListener(IPAddress.Loopback, 0);
+            gone.Start();
+            int closed = ((IPEndPoint)gone.LocalEndpoint).Port;
+            gone.Stop();
+            Check(!await Core.IsSocksServer("127.0.0.1", closed), "probe: closed port is not");
+
+            var real = Core.TailscaleJson;
+            try
+            {
+                Core.TailscaleJson = () => Task.FromResult(Status(("remote", "127.0.0.1", true), ("other", "127.0.0.2", true), ("off", "127.0.0.3", false)));
+                var found = await Core.FindServers(socks.Port);
+                Check(found.Count == 1 && found[0] == ("127.0.0.1", "remote"), "find: only the online machine running the remote mode");
+                Core.TailscaleJson = () => Task.FromResult<string>(null);
+                Check((await Core.FindServers(socks.Port)).Count == 0, "find: no Tailscale -> nothing, no error");
+            }
+            finally { Core.TailscaleJson = real; }
+        }
+    }
 
     // ---------------- split DNS ----------------
 

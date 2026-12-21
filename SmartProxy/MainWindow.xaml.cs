@@ -215,10 +215,10 @@ namespace SmartProxy
                 // server mode listens on this machine: fill in its own tailnet IP unless one of its IPs is there already
                 var text = Addr.Text.Trim();
                 int colon = text.LastIndexOf(':');
-                var host = colon < 0 ? text : text.Substring(0, colon);
                 var port = colon < 0 || !int.TryParse(text.Substring(colon + 1), out var n) ? 1080 : n;
-                if (!(System.Net.IPAddress.TryParse(host, out var ip) && Core.LocalIps().Contains(ip))) Addr.Text = own + ":" + port;
+                if (!(System.Net.IPAddress.TryParse(HostOf(text), out var ip) && Core.LocalIps().Contains(ip))) Addr.Text = own + ":" + port;
             }
+            if (client) FindServer();
             var vis = client ? Visibility.Visible : Visibility.Collapsed;
             PortPanel.Visibility = SetProxy.Visibility = ListCard.Visibility = Splitter.Visibility = vis;
             PortColumn.Width = new GridLength(client ? 96 : 0);
@@ -226,6 +226,37 @@ namespace SmartProxy
             ListCol.Width = new GridLength(client ? 1 : 0, GridUnitType.Star);
             ListCol.MinWidth = client ? 220 : 0;
             SplitCol.Width = new GridLength(client ? 10 : 0);
+        }
+
+        static string HostOf(string text)
+        {
+            int colon = text.LastIndexOf(':');
+            return colon < 0 ? text : text.Substring(0, colon);
+        }
+
+        // client mode with no address, or with this machine's own: the remote machine has to be found
+        bool NeedsServer()
+        {
+            var host = HostOf(Addr.Text.Trim());
+            return ClientMode.IsChecked == true && running == null && (host.Length == 0
+                || (System.Net.IPAddress.TryParse(host, out var ip) && !System.Net.IPAddress.IsLoopback(ip) && Core.LocalIps().Contains(ip)));
+        }
+
+        async void FindServer()
+        {
+            if (!NeedsServer()) return;
+            Core.Log("Đang tìm máy ở xa trong tailnet...");
+            List<(string ip, string name)> found;
+            try { found = await Core.FindServers(1080); }
+            catch (Exception ex) { Core.Log("Không tìm được máy ở xa: " + ex.Message); return; }
+            if (!NeedsServer()) return; // an address was typed, or the mode changed, meanwhile
+            if (found.Count == 0)
+            {
+                Core.Log("Không thấy máy nào trong tailnet đang chạy chế độ Máy ở xa (cổng 1080). Bật nó trên máy ở xa, hoặc tự nhập địa chỉ.");
+                return;
+            }
+            Addr.Text = found[0].ip + ":1080";
+            Core.Log("Tìm thấy máy ở xa: " + string.Join(", ", found.Select(f => $"{f.name} ({f.ip})")) + " -> dùng " + found[0].name);
         }
 
         void SetRunning(bool on)

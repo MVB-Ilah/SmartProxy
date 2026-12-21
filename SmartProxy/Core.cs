@@ -138,6 +138,79 @@ namespace SmartProxy
                 throw new ArgumentException($"{host} là IP của chính máy này. Hãy nhập IP Tailscale của máy ở xa (máy đang chạy chế độ Máy ở xa).");
         }
 
+        // ---------- finding the remote machine ----------
+
+        // Output of "tailscale status --json", or null when Tailscale isn't installed or running. Test hook.
+        internal static Func<Task<string>> TailscaleJson = () => Task.Run(() =>
+        {
+            var exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Tailscale", "tailscale.exe");
+            try
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo(File.Exists(exe) ? exe : "tailscale", "status --json")
+                { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true, StandardOutputEncoding = Encoding.UTF8 };
+                using (var p = System.Diagnostics.Process.Start(psi))
+                {
+                    var read = p.StandardOutput.ReadToEndAsync();
+                    if (!p.WaitForExit(5000)) { p.Kill(); return null; }
+                    return p.ExitCode == 0 ? read.Result : null;
+                }
+            }
+            catch (Exception e) when (e is System.ComponentModel.Win32Exception || e is InvalidOperationException) { return null; }
+        });
+
+        [System.Runtime.Serialization.DataContract] sealed class TsStatus
+        {
+            [System.Runtime.Serialization.DataMember] public Dictionary<string, TsPeer> Peer;
+        }
+
+        [System.Runtime.Serialization.DataContract] sealed class TsPeer
+        {
+            [System.Runtime.Serialization.DataMember] public string HostName;
+            [System.Runtime.Serialization.DataMember] public string DNSName; // "minhvb-z690.tailxxxx.ts.net.": unique, unlike HostName
+            [System.Runtime.Serialization.DataMember] public string[] TailscaleIPs;
+            [System.Runtime.Serialization.DataMember] public bool Online;
+        }
+
+        internal static List<(string ip, string name)> OnlinePeers(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return new List<(string, string)>();
+            var ser = new System.Runtime.Serialization.Json.DataContractJsonSerializer(typeof(TsStatus),
+                new System.Runtime.Serialization.Json.DataContractJsonSerializerSettings { UseSimpleDictionaryFormat = true });
+            TsStatus st;
+            using (var ms = new MemoryStream(Encoding.UTF8.GetBytes(json))) st = (TsStatus)ser.ReadObject(ms);
+            return (st?.Peer?.Values ?? Enumerable.Empty<TsPeer>())
+                .Where(p => p != null && p.Online)
+                .Select(p => (ip: p.TailscaleIPs?.FirstOrDefault(s => IPAddress.TryParse(s, out var a) && a.AddressFamily == AddressFamily.InterNetwork),
+                              name: string.IsNullOrEmpty(p.DNSName) ? p.HostName : p.DNSName.Split('.')[0]))
+                .Where(p => p.ip != null)
+                .Select(p => (p.ip, p.name ?? p.ip))
+                .ToList();
+        }
+
+        // A SOCKS5 server answers the greeting with 05 00; nothing else is sent, so the server just drops it.
+        internal static async Task<bool> IsSocksServer(string ip, int port)
+        {
+            try
+            {
+                using (var c = await Connect(ip, port, 2000))
+                {
+                    var s = c.GetStream();
+                    await s.WriteAsync(new byte[] { 5, 1, 0 }, 0, 3);
+                    var r = ReadExactly(s, 2);
+                    return await Task.WhenAny(r, Task.Delay(2000)) == r && r.Result[0] == 5 && r.Result[1] == 0;
+                }
+            }
+            catch { return false; }
+        }
+
+        /// <summary>Online tailnet machines with a SOCKS server on the port, i.e. running the remote mode.</summary>
+        public static async Task<List<(string ip, string name)>> FindServers(int port)
+        {
+            var peers = OnlinePeers(await TailscaleJson());
+            var ok = await Task.WhenAll(peers.Select(p => IsSocksServer(p.ip, port)));
+            return peers.Where((p, i) => ok[i]).ToList();
+        }
+
         public static string OwnTailnetIp(IEnumerable<IPAddress> mine) =>
             mine.Where(IsTailnet).OrderBy(a => a.AddressFamily == AddressFamily.InterNetwork ? 0 : 1).FirstOrDefault()?.ToString();
 
