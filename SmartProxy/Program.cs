@@ -23,7 +23,7 @@ namespace SmartProxy
 
             var app = new Application();
             var window = new MainWindow(autostart: args.Contains("--start"));
-            app.SessionEnding += (s, e) => window.Stop(); // log off / shutdown: put the Windows proxy back
+            app.SessionEnding += (s, e) => { window.Quitting = true; window.Stop(); }; // log off / shutdown: put the Windows proxy back, let the window close
             new Thread(() => { while (wake.WaitOne()) window.Dispatcher.BeginInvoke(new Action(window.ShowFromTray)); }) { IsBackground = true }.Start();
             if (args.Contains("--tray"))
             {

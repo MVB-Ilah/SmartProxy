@@ -34,10 +34,18 @@ namespace SmartProxy
         readonly Tray tray;
         WindowState restoreState = WindowState.Normal;
 
+        internal bool Quitting; // set by the tray's "Thoát" and by Windows logging off
+
+        void Quit()
+        {
+            Quitting = true;
+            Close();
+        }
+
         public MainWindow(bool autostart)
         {
             InitializeComponent();
-            tray = new Tray(ShowFromTray, Toggle, Close);
+            tray = new Tray(ShowFromTray, Toggle, Quit);
             StateChanged += (s, e) =>
             {
                 if (WindowState != WindowState.Minimized) { restoreState = WindowState; return; }
@@ -59,7 +67,17 @@ namespace SmartProxy
             var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
             timer.Tick += (s, e) => Poll();
             timer.Start();
-            Closing += (s, e) => Stop();
+            Closing += (s, e) =>
+            {
+                if (!Quitting)
+                {
+                    e.Cancel = true; // X = go to the tray like minimize; only the tray's "Thoát" exits
+                    Hide();
+                    tray.TipOnce();
+                    return;
+                }
+                Stop();
+            };
 
             try
             {

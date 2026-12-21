@@ -219,7 +219,7 @@ static partial class Tests
                 Check(client.Must("Addr").Current.IsEnabled, "client: inputs unlocked after turning off");
 
                 ((WindowPattern)client.Win.GetCurrentPattern(WindowPattern.Pattern)).Close();
-                Check(client.Proc.WaitForExit(5000), "closing the window exits the app");
+                Check(client.Wait(() => !IsWindowVisible(hwnd)) && !client.Proc.WaitForExit(1500), "X hides the window to the tray, the app keeps running");
                 var cfg = client.File("config.ini");
                 Check(cfg.Contains("mode=client") && cfg.Contains("addr=127.0.0.1:" + socksPort) && cfg.Contains("port=" + proxyPort) && cfg.Contains("setproxy=0"),
                       "config.ini remembers mode, address, port and the switch");
@@ -274,7 +274,8 @@ static partial class Tests
                 Check(w.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, "StatusText")).Current.Name == "Đang chạy",
                       "--start --tray: opening the exe shows the window, proxy still on");
                 ((WindowPattern)w.GetCurrentPattern(WindowPattern.Pattern)).Close();
-                Check(boot.Proc.WaitForExit(5000), "--start --tray: closing the window exits the app");
+                Check(boot.Wait(() => boot.FindWin() == null) && !boot.Proc.WaitForExit(1500), "--start --tray: X hides the window again, the app keeps running");
+                Check(await ConnectVia(proxyPort, "127.0.0.1", origin.Port) == TlsEcho, "--start --tray: proxy still works after X");
             }
 
             // ---- invalid input ----
