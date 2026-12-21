@@ -99,6 +99,8 @@ static partial class Tests
         {
         Environment.SetEnvironmentVariable("SMARTPROXY_UPDATE_REPO", "test/SmartProxy");
         Environment.SetEnvironmentVariable("SMARTPROXY_UPDATE_API", "http://127.0.0.1:" + github.Port);
+        // ...and an empty fake tailnet: an app with no address must not find (and fill in) a real machine mid-test
+        Environment.SetEnvironmentVariable("SMARTPROXY_TAILSCALE_STATUS", "{\"Peer\":{}}");
         using (var origin = new Fake(TlsOrHttpEcho))
         using (var server = new App(exe, Path.Combine(root, "server")))
         {

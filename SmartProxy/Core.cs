@@ -143,7 +143,10 @@ namespace SmartProxy
         // Output of "tailscale status --json", or null when Tailscale isn't installed or running. Test hook.
         internal static Func<Task<string>> TailscaleJson = () => Task.Run(() =>
         {
-            var exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Tailscale", "tailscale.exe");
+            // the UI tests start the real exe: they hand it a fake status so it never probes the real tailnet
+            var fake = Environment.GetEnvironmentVariable("SMARTPROXY_TAILSCALE_STATUS");
+            if (fake != null) return fake;
+            var exe =Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Tailscale", "tailscale.exe");
             try
             {
                 var psi = new System.Diagnostics.ProcessStartInfo(File.Exists(exe) ? exe : "tailscale", "status --json")
@@ -158,6 +161,7 @@ namespace SmartProxy
             catch (Exception e) when (e is System.ComponentModel.Win32Exception || e is InvalidOperationException) { return null; }
         });
 
+#pragma warning disable 0649 // filled in by the JSON serializer
         [System.Runtime.Serialization.DataContract] sealed class TsStatus
         {
             [System.Runtime.Serialization.DataMember] public Dictionary<string, TsPeer> Peer;
@@ -170,6 +174,7 @@ namespace SmartProxy
             [System.Runtime.Serialization.DataMember] public string[] TailscaleIPs;
             [System.Runtime.Serialization.DataMember] public bool Online;
         }
+#pragma warning restore 0649
 
         internal static List<(string ip, string name)> OnlinePeers(string json)
         {
