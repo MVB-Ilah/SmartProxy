@@ -38,6 +38,14 @@ namespace SmartProxy
             return true;
         }
 
+        /// <summary>The proxy Windows uses now (e.g. a company one), unless it is ours: we must go through it too.</summary>
+        public static (string server, string bypass) Current(string ours)
+        {
+            using (var k = Open())
+                return k.GetValue("ProxyEnable") is int on && on == 1 && k.GetValue("ProxyServer") is string s && s != ours
+                    ? (s, k.GetValue("ProxyOverride") as string) : (null, null);
+        }
+
         public void Set(string addr)
         {
             using (var k = Open())

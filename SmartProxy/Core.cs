@@ -25,6 +25,9 @@ namespace SmartProxy
         public static readonly ConcurrentDictionary<string, byte> Forced = new ConcurrentDictionary<string, byte>(); // a set
         public static Action<string> LogSink = Console.WriteLine;  // the GUI swaps this out
         internal static Func<string, int, Task<TcpClient>> OpenDirect = (h, p) => Connect(h, p, TimeoutMs); // test hook
+        // The network's own proxy (e.g. a company proxy set in Windows before we replaced it): "direct" goes through it.
+        internal static (string host, int port)? Upstream;
+        internal static string[] Bypass = new string[0]; // its exceptions (Windows ProxyOverride): really direct
         // A VPN's DNS may answer with an internal IP that this VPN can't reach; the public answer often works.
         public static readonly ConcurrentDictionary<string, (IPAddress ip, DateTime when)> Rerouted = new ConcurrentDictionary<string, (IPAddress, DateTime)>();
         internal static Func<string, Task<IPAddress[]>> SystemDns = Dns.GetHostAddressesAsync;              // test hook
@@ -135,6 +138,50 @@ namespace SmartProxy
             return c;
         }
 
+        // server/bypass as Windows stores them: "host:port", "http://host:port" or "http=h:p;https=h:p"; "a.com;*.b.com;<local>"
+        public static void SetUpstream(string server, string bypass)
+        {
+            Upstream = null;
+            Bypass = (bypass ?? "").Split(';').Select(b => b.Trim()).Where(b => b.Length > 0).ToArray();
+            var entries = (server ?? "").Split(';').Select(e => e.Trim()).ToArray();
+            var s = entries.FirstOrDefault(e => e.StartsWith("https=", StringComparison.OrdinalIgnoreCase))
+                    ?? entries.FirstOrDefault(e => e.StartsWith("http=", StringComparison.OrdinalIgnoreCase))
+                    ?? entries.FirstOrDefault(e => e.Length > 0 && !e.Contains("="));
+            if (s == null) return; // none, or only socks=/ftp=
+            s = s.Substring(s.IndexOf('=') + 1);
+            int k = s.IndexOf("://");
+            if (k >= 0) s = s.Substring(k + 3);
+            Upstream = HostPort(s.TrimEnd('/'), 80);
+        }
+
+        // like Windows, loopback never goes through the proxy, listed or not
+        internal static bool Bypassed(string host) => host == "localhost" || (IPAddress.TryParse(host, out var ip) && IPAddress.IsLoopback(ip)) || Bypass.Any(b => b == "<local>" ? !host.Contains(".") && !host.Contains(":")
+            : System.Text.RegularExpressions.Regex.IsMatch(host, "^" + System.Text.RegularExpressions.Regex.Escape(b).Replace(@"\*", ".*") + "$",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase));
+
+        // decided on the site's name: a public-IP retry for a bypassed site must stay direct too
+        internal static bool ViaProxy(string host) => Upstream != null && !Bypassed(host);
+
+        // shortcut: CONNECT even for port 80; a proxy that only allows CONNECT to 443 sends plain-HTTP sites via tailnet
+        static async Task<TcpClient> ViaUpstream(string host, int port)
+        {
+            var c = await Connect(Upstream.Value.host, Upstream.Value.port, TimeoutMs);
+            try
+            {
+                var s = c.GetStream();
+                var target = (host.Contains(":") ? "[" + host + "]" : host) + ":" + port;
+                var req = Encoding.ASCII.GetBytes($"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+                await s.WriteAsync(req, 0, req.Length);
+                var rt = ReadHead(s);
+                if (await Task.WhenAny(rt, Task.Delay(TimeoutMs)) != rt) throw new TimeoutException("proxy " + Upstream.Value.host + " timeout");
+                var status = Latin1.GetString((await rt).head).Split(new[] { "\r\n" }, StringSplitOptions.None)[0];
+                // a refusal (e.g. 403 for a site the company proxy filters) counts as blocked
+                if (status.Split(' ').ElementAtOrDefault(1) != "200") throw new IOException("proxy " + Upstream.Value.host + ": " + status);
+                return c;
+            }
+            catch { c.Close(); throw; }
+        }
+
         static async Task<byte[]> ReadExactly(Stream s, int n)
         {
             var buf = new byte[n];
@@ -209,9 +256,9 @@ namespace SmartProxy
             await ReadExactly(s, n + 2);
         }
 
-        internal static async Task<(TcpClient conn, byte[] reply)> TryDirect(string host, int port, byte[] first)
+        internal static async Task<(TcpClient conn, byte[] reply)> TryDirect(string host, int port, byte[] first, bool viaProxy = false)
         {
-            var c = await OpenDirect(host, port);
+            var c = await (viaProxy ? ViaUpstream(host, port) : OpenDirect(host, port));
             var s = c.GetStream();
             if (first.Length == 0 || first[0] != 0x16)
             {
@@ -312,32 +359,58 @@ namespace SmartProxy
 
         internal static async Task<(TcpClient conn, byte[] reply)> Pick(string host, int port, byte[] first)
         {
-            if (!IsForced(host) && (!Blocked.TryGetValue(host, out var when) || DateTime.UtcNow - when > Retest))
+            bool forced = IsForced(host);
+            bool known = !forced && Blocked.TryGetValue(host, out var when) && DateTime.UtcNow - when <= Retest;
+            if (!forced && !known)
             {
-                if (Rerouted.TryGetValue(host, out var alt) && DateTime.UtcNow - alt.when < Retest)
-                {
-                    try { return await TryDirect(alt.ip.ToString(), port, first); }
-                    catch { Rerouted.TryRemove(host, out _); }
-                }
-                try
-                {
-                    var r = await TryDirect(host, port, first);
-                    if (Blocked.TryRemove(host, out _)) { Log("UNBLOCKED " + host); SaveLearned(); }
-                    return r;
-                }
-                catch (Exception e)
-                {
-                    var viaPublic = await TryPublicIp(host, port, first);
-                    if (viaPublic != null) return viaPublic.Value;
-                    bool isNew = !Blocked.ContainsKey(host);
-                    Blocked[host] = DateTime.UtcNow;
-                    Log($"BLOCKED {host}:{port} ({e.GetType().Name}: {e.Message}) -> via tailnet");
-                    if (isNew) SaveLearned();
-                }
+                var r = await TryDirectWays(host, port, first);
+                if (r != null) return r.Value;
             }
-            var c = await OpenSocks(host, port);
-            if (first.Length > 0) await c.GetStream().WriteAsync(first, 0, first.Length);
-            return (c, new byte[0]);
+            try
+            {
+                var c = await OpenSocks(host, port);
+                if (first.Length > 0) await c.GetStream().WriteAsync(first, 0, first.Length);
+                return (c, new byte[0]);
+            }
+            catch when (known)
+            {
+                // tailnet unreachable: the remembered block may be stale (learned on another network, or by mistake)
+                var r = await TryDirectWays(host, port, first);
+                if (r != null) return r.Value;
+                throw;
+            }
+        }
+
+        // Direct, the remembered public IP, then a fresh public-DNS IP; null (site marked blocked) if none works.
+        static async Task<(TcpClient conn, byte[] reply)?> TryDirectWays(string host, int port, byte[] first)
+        {
+            bool viaProxy = ViaProxy(host);
+            if (!viaProxy && Rerouted.TryGetValue(host, out var alt) && DateTime.UtcNow - alt.when < Retest)
+            {
+                try { return await Unblocked(host, await TryDirect(alt.ip.ToString(), port, first)); }
+                catch { Rerouted.TryRemove(host, out _); }
+            }
+            try
+            {
+                return await Unblocked(host, await TryDirect(host, port, first, viaProxy));
+            }
+            catch (Exception e)
+            {
+                // the network's proxy resolves names itself, so this machine's DNS answer doesn't matter there
+                var viaPublic = viaProxy ? null : await TryPublicIp(host, port, first);
+                if (viaPublic != null) return await Unblocked(host, viaPublic.Value);
+                bool isNew = !Blocked.ContainsKey(host);
+                Blocked[host] = DateTime.UtcNow;
+                Log($"BLOCKED {host}:{port} ({e.GetType().Name}: {e.Message}) -> via tailnet");
+                if (isNew) SaveLearned();
+                return null;
+            }
+        }
+
+        static Task<(TcpClient conn, byte[] reply)> Unblocked(string host, (TcpClient conn, byte[] reply) r)
+        {
+            if (Blocked.TryRemove(host, out _)) { Log("UNBLOCKED " + host); SaveLearned(); }
+            return Task.FromResult(r);
         }
 
         static byte[] ForceClose(byte[] head)

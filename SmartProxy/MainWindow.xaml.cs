@@ -205,10 +205,12 @@ namespace SmartProxy
             bool client = ClientMode.IsChecked == true;
             AddrLabel.Text = client ? "Địa chỉ SOCKS server trong tailnet" : "IP Tailscale của chính máy này : cổng";
             var vis = client ? Visibility.Visible : Visibility.Collapsed;
-            PortPanel.Visibility = SetProxy.Visibility = ListCard.Visibility = vis;
-            PortColumn.Width = new GridLength(client ? 110 : 0);
-            ListRow.Height = new GridLength(client ? 3 : 0, GridUnitType.Star);
-            ListRow.MinHeight = client ? 150 : 0;
+            PortPanel.Visibility = SetProxy.Visibility = ListCard.Visibility = Splitter.Visibility = vis;
+            PortColumn.Width = new GridLength(client ? 96 : 0);
+            // server mode: no site list, the log takes the whole width
+            ListCol.Width = new GridLength(client ? 1 : 0, GridUnitType.Star);
+            ListCol.MinWidth = client ? 220 : 0;
+            SplitCol.Width = new GridLength(client ? 10 : 0);
         }
 
         void SetRunning(bool on)
@@ -236,6 +238,9 @@ namespace SmartProxy
                     running = Server.StartSocks(host, p);
                 else
                 {
+                    var (up, bypass) = WinProxy.Current("127.0.0.1:" + Port.Text.Trim()); // read before Set replaces it
+                    Core.SetUpstream(up, bypass);
+                    if (Core.Upstream != null) Core.Log($"Mạng này ra Internet qua proxy {up}: kết nối thẳng sẽ đi qua proxy đó");
                     running = Server.StartClient(host, p, int.Parse(Port.Text.Trim()));
                     if (SetProxy.IsChecked == true)
                     {

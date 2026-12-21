@@ -109,6 +109,7 @@ static partial class Tests
         Core.Retest = TimeSpan.FromMinutes(30);
         Core.OpenDirect = (h, p) => Core.Connect(h, p, Core.TimeoutMs);
         Core.Rerouted.Clear();
+        Core.SetUpstream(null, null);
         Core.SystemDns = Dns.GetHostAddressesAsync;
         Core.PublicDns = h => Task.FromResult(new IPAddress[0]); // tests never query the real 1.1.1.1
     }
@@ -381,6 +382,92 @@ static partial class Tests
             Core.OpenDirect = Spy(calls, (h, p) => throw new Exception("must not be called"));
             await ConnectVia(proxy.Port, "www.example.test", 443);
             Check(calls.Count == 0, "forced domain also covers its subdomains");
+
+            // tailnet server down: a remembered block (maybe stale, from another network) must not lock the site out
+            var gone = new TcpListener(IPAddress.Loopback, 0);
+            gone.Start();
+            int deadSocks = ((IPEndPoint)gone.LocalEndpoint).Port;
+            gone.Stop();
+            using (var noTailnet = Server.StartClient("127.0.0.1", deadSocks, 0))
+            {
+                Reset();
+                Core.Blocked["127.0.0.1"] = DateTime.UtcNow;
+                Core.SaveLearned();
+                Check(await ConnectVia(noTailnet.Port, "127.0.0.1", origin.Port) == TlsEcho && !Core.Blocked.ContainsKey("127.0.0.1"),
+                      "learned-blocked site + tailnet down -> tries direct, loads, and is unblocked");
+                Check(File.ReadAllText(Core.LearnedFile).Trim() == "", "stale block removed from learned.txt");
+
+                Reset();
+                Core.Blocked["localhost"] = DateTime.UtcNow;
+                Core.OpenDirect = (h, p) => throw new SocketException(10054);
+                Check(await ConnectVia(noTailnet.Port, "localhost", origin.Port) == "" && Core.Blocked.ContainsKey("localhost"),
+                      "learned-blocked site + tailnet down + direct blocked -> fails cleanly, stays blocked");
+                Core.Forced["localhost"] = 0;
+                var tried = new List<string>();
+                Core.OpenDirect = Spy(tried, (h, p) => throw new Exception("must not be called"));
+                await ConnectVia(noTailnet.Port, "localhost", origin.Port);
+                Check(tried.Count == 0, "forced site never falls back to direct, even with tailnet down");
+            }
+            Core.SocksPort = socks.Port; // StartClient set the shared SOCKS address; give the main proxy its server back
+
+            // a company network where only its proxy reaches the Internet (403 for sites it filters)
+            var corpSeen = new List<string>();
+            using (var corp = new Fake(async c =>
+            {
+                var s = c.GetStream();
+                var buf = new byte[4096];
+                int n = await s.ReadAsync(buf, 0, buf.Length);
+                var target = Encoding.ASCII.GetString(buf, 0, n).Split(' ')[1];
+                lock (corpSeen) corpSeen.Add(target);
+                var ok = Encoding.ASCII.GetBytes(target.StartsWith("filtered.test") ? "HTTP/1.1 403 Forbidden\r\n\r\n" : "HTTP/1.1 200 Connection established\r\n\r\n");
+                if (target.StartsWith("filtered.test")) { await s.WriteAsync(ok, 0, ok.Length); return; }
+                await s.WriteAsync(ok, 0, ok.Length);
+                using (var up = new TcpClient("127.0.0.1", origin.Port))
+                    await Task.WhenAny(s.CopyToAsync(up.GetStream()), up.GetStream().CopyToAsync(s));
+            }))
+            {
+                Reset();
+                Core.SetUpstream("http=127.0.0.1:1;https=http://127.0.0.1:" + corp.Port + "/", "*.intra.test;<local>");
+                Check(Core.Upstream == ("127.0.0.1", corp.Port), "upstream: takes the https= entry, strips scheme and slash");
+                Check(Core.Bypassed("a.intra.test") && Core.Bypassed("pc1") && !Core.Bypassed("intra.test") && !Core.Bypassed("x.com"),
+                      "upstream: bypass list with wildcard and <local>");
+                Check(Core.Bypassed("127.0.0.1") && Core.Bypassed("::1") && Core.Bypassed("localhost"), "upstream: loopback always bypassed, like Windows");
+                Check(await ConnectVia(proxy.Port, "site.test", origin.Port) == TlsEcho && Core.Blocked.IsEmpty
+                      && corpSeen.Contains("site.test:" + origin.Port), "company proxy: normal site loads through it, not marked blocked");
+                await ConnectVia(proxy.Port, "filtered.test", origin.Port); // the test SOCKS server can't resolve it; only the decision matters
+                Check(Core.Blocked.ContainsKey("filtered.test"), "company proxy 403 -> site marked blocked (via tailnet)");
+                corpSeen.Clear();
+                Core.SetUpstream("127.0.0.1:" + corp.Port, "localhost");
+                var direct0 = new List<string>();
+                Core.OpenDirect = Spy(direct0, (h, p) => Core.Connect("127.0.0.1", p, Core.TimeoutMs)); // localhost tries ::1 first, slow on Windows
+                Check(await ConnectVia(proxy.Port, "localhost", origin.Port) == TlsEcho && corpSeen.Count == 0 && direct0.SequenceEqual(new[] { "localhost" }),
+                      "company proxy: bypassed host connects really direct");
+                Core.SetUpstream("127.0.0.1:" + corp.Port, "*.intra.test");
+                Check(await ConnectVia(proxy.Port, "127.0.0.1", origin.Port) == TlsEcho && corpSeen.Count == 0 && !Core.Blocked.ContainsKey("127.0.0.1"),
+                      "company proxy: loopback connects direct even when not listed");
+                // a VPN site in the exceptions: internal IP times out, the public IP must be tried directly, not via the company proxy
+                Reset();
+                corpSeen.Clear();
+                var direct = new List<string>();
+                Core.SetUpstream("127.0.0.1:" + corp.Port, "*.vpn.test");
+                Core.SystemDns = Answers("10.0.0.5");
+                Core.PublicDns = Answers("127.0.0.1");
+                Core.OpenDirect = Spy(direct, (h, p) => h == "login.vpn.test" ? throw new TimeoutException("connect timeout") : Core.Connect(h, p, Core.TimeoutMs));
+                Check(await ConnectVia(proxy.Port, "login.vpn.test", origin.Port) == TlsEcho && direct.SequenceEqual(new[] { "login.vpn.test", "127.0.0.1" })
+                      && corpSeen.Count == 0 && !Core.Blocked.ContainsKey("login.vpn.test"),
+                      "company proxy + VPN exception: public-IP retry stays direct, page loads");
+                direct.Clear();
+                Check(await ConnectVia(proxy.Port, "login.vpn.test", origin.Port) == TlsEcho && direct.SequenceEqual(new[] { "127.0.0.1" }) && corpSeen.Count == 0,
+                      "company proxy + VPN exception: next visit uses the remembered public IP directly");
+                // a site via the company proxy: its DNS is the proxy's business, no public-DNS retry
+                var dnsAsked = false;
+                Core.SystemDns = h => { dnsAsked = true; return Task.FromResult(new[] { IPAddress.Parse("10.0.0.5") }); };
+                await ConnectVia(proxy.Port, "filtered.test", origin.Port);
+                Check(!dnsAsked && Core.Blocked.ContainsKey("filtered.test"), "company proxy refuses -> no public-DNS retry, straight to tailnet");
+
+                Core.SetUpstream("socks=127.0.0.1:" + corp.Port, null);
+                Check(Core.Upstream == null, "upstream: socks-only setting is ignored");
+            }
         }
 
         Reset();
@@ -789,6 +876,14 @@ static partial class Tests
             Check(!wp.Active, "Restore clears the memory");
             wp.Restore();
             Check(true, "Restore twice is harmless");
+
+            using (var k = Registry.CurrentUser.CreateSubKey(testKey))
+                k.SetValue("ProxyOverride", "*.corp.local;<local>", RegistryValueKind.String);
+            Check(WinProxy.Current("127.0.0.1:8899") == ("corp-proxy:3128", "*.corp.local;<local>"), "Current reads the company proxy and its exceptions");
+            Check(WinProxy.Current("corp-proxy:3128") == (null, null), "Current ignores our own address (a leftover)");
+            using (var k = Registry.CurrentUser.CreateSubKey(testKey))
+                k.SetValue("ProxyEnable", 0, RegistryValueKind.DWord);
+            Check(WinProxy.Current("127.0.0.1:8899") == (null, null), "Current ignores a proxy that is switched off");
 
             using (var k = Registry.CurrentUser.CreateSubKey(testKey)) { k.SetValue("ProxyEnable", 1, RegistryValueKind.DWord); k.SetValue("ProxyServer", "127.0.0.1:8899"); }
             Check(wp.ClearLeftover("127.0.0.1:8899"), "leftover from a crash is detected");
