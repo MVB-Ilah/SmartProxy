@@ -10,8 +10,8 @@
     <AssemblyName>SmartProxy</AssemblyName>
     <RootNamespace>SmartProxy</RootNamespace>
     <ApplicationIcon>app.ico</ApplicationIcon>
-    <!-- bump for each release; the GitHub release tag must match: v1.1.0 -->
-    <Version>1.1.0</Version>
+    <!-- bump for each release; the GitHub release tag must match: v1.2.0 -->
+    <Version>1.2.0</Version>
     <Product>SmartProxy</Product>
   </PropertyGroup>
   <ItemGroup>
