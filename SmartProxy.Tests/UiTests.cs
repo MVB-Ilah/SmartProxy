@@ -326,6 +326,14 @@ static partial class Tests
                 bad.Click("CheckUpdateButton");
                 Check(bad.Wait(() => bad.Text("UpdateStatus") == "Bạn đang dùng phiên bản mới nhất (" + ver + ")." && bad.El("DownloadButton") == null),
                       "info: same version on GitHub -> 'mới nhất', no download button");
+
+                bad.Select("MainTab");
+                bad.Type("Addr", "127.0.0.1:" + socksPort);
+                bad.Click("ToggleButton");
+                Check(bad.Wait(() => bad.Text("StatusText") == "Đang chạy"), "quit button: proxy on before quitting");
+                bad.Click("QuitButton");
+                Check(bad.Proc.WaitForExit(5000), "quit button exits the app for real");
+                Check(Throws<SocketException>(() => new TcpClient("127.0.0.1", proxyPort)), "quit button: proxy port closed");
             }
 
             // ---- exe in a read-only folder: settings go to AppData ----

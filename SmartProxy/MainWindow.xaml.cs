@@ -42,6 +42,8 @@ namespace SmartProxy
             Close();
         }
 
+        void Quit_Click(object sender, RoutedEventArgs e) => Quit();
+
         public MainWindow(bool autostart)
         {
             InitializeComponent();

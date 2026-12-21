@@ -146,6 +146,25 @@
       </Setter>
     </Style>
 
+    <!-- Header quit button: red on hover, so it reads as "exit", not as the window's X -->
+    <Style x:Key="QuitBtn" TargetType="Button" BasedOn="{StaticResource GhostBtn}">
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="b" Background="Transparent" CornerRadius="5" Width="30" Height="30">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="b" Property="Background" Value="{DynamicResource DeleteHoverBack}"/>
+                <Setter Property="Foreground" Value="{DynamicResource DeleteHoverFore}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
     <!-- Segmented control (tabs, mode) -->
     <Style x:Key="SegmentBox" TargetType="Border">
       <Setter Property="Background" Value="{DynamicResource SegmentBg}"/>
@@ -273,6 +292,7 @@
         <ColumnDefinition Width="Auto"/>
         <ColumnDefinition Width="Auto"/>
         <ColumnDefinition Width="Auto"/>
+        <ColumnDefinition Width="Auto"/>
       </Grid.ColumnDefinitions>
       <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
         <Border Width="30" Height="30" CornerRadius="7" Background="{DynamicResource Accent}">
@@ -314,6 +334,8 @@
               ToolTip="Mở thư mục cài đặt" Click="Folder_Click"/>
       <Button x:Name="ThemeButton" Grid.Column="5" Style="{StaticResource GhostBtn}" Margin="2,0,0,0"
               ToolTip="Đổi giao diện sáng / tối" Click="Theme_Click"/>
+      <Button x:Name="QuitButton" Grid.Column="6" Style="{StaticResource QuitBtn}" Margin="2,0,0,0" Content="&#xE7E8;"
+              ToolTip="Thoát SmartProxy (tắt proxy, trả lại proxy Windows). Nút X chỉ thu xuống khay." Click="Quit_Click"/>
     </Grid>
 
     <Grid x:Name="MainPage" Grid.Row="1">
