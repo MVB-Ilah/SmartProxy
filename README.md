@@ -19,11 +19,11 @@ Copy **`dist\SmartProxy.exe`** (khoảng 50 KB) vào một thư mục riêng tr�
 2. Nhập địa chỉ ở trên.
 3. Bấm **Bật**.
 
-Khi bật, app tự đặt proxy cho Windows. Khi bấm Tắt hoặc đóng app, app trả lại cài đặt proxy như cũ.
+Khi bật, app tự đặt proxy cho Windows. Khi bấm Tắt, hoặc chọn Thoát ở icon khay hệ thống, app trả lại cài đặt proxy như cũ.
 
 **Giao diện sáng / tối:** mặc định app theo cài đặt sáng/tối của Windows. Bấm nút mặt trời/mặt trăng ở góc trên để đổi. App ghi nhớ lựa chọn vào `config.ini`.
 
-**Khay hệ thống:** bấm nút thu nhỏ (–) thì cửa sổ ẩn xuống khay hệ thống, proxy vẫn chạy bình thường. Icon có chấm xanh nghĩa là đang chạy. Bấm vào icon để mở lại cửa sổ; chuột phải để Bật/Tắt hoặc Thoát. Windows 11 có thể giấu icon trong mũi tên ^ ở khay: kéo icon ra thanh tác vụ nếu muốn luôn thấy. Mở lại file exe khi app đang ẩn sẽ hiện lại cửa sổ cũ, không mở thêm bản thứ hai. Nút đóng (×) vẫn thoát hẳn app.
+**Khay hệ thống:** bấm nút thu nhỏ (–) hoặc nút đóng (×) thì cửa sổ ẩn xuống khay hệ thống, proxy vẫn chạy bình thường. Icon có chấm xanh nghĩa là đang chạy. Bấm vào icon để mở lại cửa sổ; chuột phải để Bật/Tắt hoặc Thoát. Windows 11 có thể giấu icon trong mũi tên ^ ở khay: kéo icon ra thanh tác vụ nếu muốn luôn thấy. Mở lại file exe khi app đang ẩn sẽ hiện lại cửa sổ cũ, không mở thêm bản thứ hai. Muốn thoát hẳn app: chuột phải icon ở khay → **Thoát**. Khi Windows đăng xuất hoặc tắt máy, app cũng tự thoát và trả lại proxy như cũ.
 
 **Tự chạy khi khởi động máy:** bật công tắc "Tự chạy khi khởi động Windows" trong app. Mỗi lần đăng nhập Windows, app tự bật proxy và chỉ nằm ở khay hệ thống, không hiện cửa sổ. App ghi vào `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, nên không cần quyền admin. Nếu bạn chuyển exe sang chỗ khác, công tắc sẽ hiện tắt: bật lại là app cập nhật đường dẫn mới. Nếu bạn tắt SmartProxy trong Task Manager (tab Khởi động), công tắc trong app cũng hiện tắt. App đọc lại trạng thái này mỗi khi cửa sổ được mở lên. Bật công tắc trong app sẽ gỡ trạng thái tắt trong Task Manager. Nếu trước đây bạn đã tạo shortcut trong `shell:startup`, hãy xóa shortcut đó đi. Dòng lệnh tương ứng là `SmartProxy.exe --start --tray`.
 
@@ -70,8 +70,10 @@ Cách sửa:
 
 Các bản phát hành nằm ở mục **Releases** của một repo GitHub. Tab **Thông tin** trong app đọc bản mới nhất từ đó, mỗi khi bạn bấm "Kiểm tra cập nhật", 5 giây sau khi mở app, rồi cứ 24 giờ một lần. Khi có bản mới, app báo trong nhật ký và hiện chấm đỏ trên tab Thông tin. App **không tự tải hay tự thay file**: nút "Mở trang tải bản mới" chỉ mở trang release trong trình duyệt. Mỗi lần kiểm tra, app gửi đến `api.github.com` đúng một request có User-Agent `SmartProxy-update-check`, không gửi kèm dữ liệu gì khác.
 
+**Cập nhật lên bản mới:** tải `SmartProxy.exe` mới, chuột phải icon SmartProxy ở khay → **Thoát** (bấm × chỉ ẩn app, nên Windows sẽ báo file đang được dùng), thay file cũ bằng file mới rồi mở lại. Cài đặt và danh sách trang vẫn giữ nguyên.
+
 **Thiết lập một lần**
-1. Repo công khai đã tạo: https://github.com/MVB-Ilah/SmartProxy (chỉ có README; không bắt buộc đưa mã nguồn lên). Repo phải công khai thì app mới đọc được bản mới mà không cần đăng nhập.
+1. Repo công khai: https://github.com/MVB-Ilah/SmartProxy (chứa cả mã nguồn). Repo phải công khai thì app mới đọc được bản mới mà không cần đăng nhập.
 2. `DefaultRepo` trong `SmartProxy/Updates.cs` đã đặt là `"MVB-Ilah/SmartProxy"`. Nếu để trống, tab Thông tin sẽ ghi "Bản này chưa gắn nơi phát hành bản mới".
 
 **Mỗi lần ra bản mới**

@@ -378,7 +378,7 @@
             <CheckBox x:Name="SetProxy" Style="{StaticResource Switch}" IsChecked="True" Margin="0,0,12,0">
               <StackPanel>
                 <TextBlock Text="Tự đặt proxy cho Windows" FontWeight="SemiBold"/>
-                <TextBlock Text="Đặt khi bật, trả lại như cũ khi tắt hoặc đóng app" Style="{StaticResource Hint}" Margin="0,1,0,0"/>
+                <TextBlock Text="Đặt khi bật, trả lại như cũ khi tắt hoặc Thoát ở khay" Style="{StaticResource Hint}" Margin="0,1,0,0"/>
               </StackPanel>
             </CheckBox>
             <CheckBox x:Name="AutoStartBox" Style="{StaticResource Switch}">
