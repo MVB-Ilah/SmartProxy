@@ -108,3 +108,7 @@ python -m unittest test_smartproxy -v           # bản Python cho Linux
 
 - Test lõi gồm: quyết định đi thẳng hay đi vòng, các kiểu chặn (reset, timeout, trang chặn, từ chối kết nối), HTTP/CONNECT, SOCKS5 server, truyền 8 MB không sai byte nào, 100 kết nối song song, các file danh sách, và đặt/trả proxy Windows. Phần proxy Windows dùng một khóa registry riêng cho test, không đụng cài đặt thật.
 - Test giao diện mở `SmartProxy.exe` thật rồi bấm nút, nhập ô và kiểm tra trạng thái như người dùng. Công tắc "Tự đặt proxy cho Windows" được tắt trước khi chạy, nên cài đặt mạng thật không bị đổi. Trong lúc chạy đừng dùng chuột hay bàn phím.
+
+## Giấy phép
+
+Mã nguồn phát hành theo [giấy phép MIT](LICENSE): ai cũng được dùng, sửa, chia sẻ và bán lại, kể cả trong sản phẩm thương mại, miễn là giữ lại thông báo bản quyền và nội dung giấy phép. Phần mềm được cung cấp nguyên trạng, không có bảo hành.
