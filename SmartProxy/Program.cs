@@ -13,6 +13,15 @@ namespace SmartProxy
         [STAThread]
         static void Main(string[] args)
         {
+            // started by "Cập nhật ngay": wait for the old copy to quit, or the one-copy check below would hand over to it
+            int after = Array.IndexOf(args, "--after");
+            if (after >= 0 && after + 1 < args.Length && int.TryParse(args[after + 1], out int oldPid))
+            {
+                try { using (var old = System.Diagnostics.Process.GetProcessById(oldPid)) old.WaitForExit(15000); }
+                catch (ArgumentException) { } // already gone
+            }
+            try { System.IO.File.Delete(Updates.OldPath(System.Reflection.Assembly.GetEntryAssembly().Location)); } catch { } // left by an update; no-op otherwise
+
             // One copy per folder: opening the exe again while it hides in the tray brings that window back
             // instead of starting a second proxy that fails on the busy port.
             string id;

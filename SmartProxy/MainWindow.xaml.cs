@@ -197,6 +197,7 @@ namespace SmartProxy
                     newer = latest;
                     UpdateStatus.Text = "Có phiên bản mới: " + Updates.Show(latest) + " (bạn đang dùng " + cur + ").";
                     DownloadButton.Visibility = UpdateDot.Visibility = Visibility.Visible;
+                    UpdateButton.Visibility = Updates.ExeUrl != null ? Visibility.Visible : Visibility.Collapsed;
                 }
                 else
                     UpdateStatus.Text = latest == null ? "Chưa có bản phát hành nào trên GitHub." : "Bạn đang dùng phiên bản mới nhất (" + cur + ").";
@@ -207,6 +208,33 @@ namespace SmartProxy
                     UpdateStatus.Text = "Không kiểm tra được: " + (ex is TaskCanceledException ? "quá thời gian chờ." : ex.GetBaseException().Message);
             }
             finally { CheckUpdateButton.IsEnabled = true; }
+        }
+
+        async void Update_Click(object sender, RoutedEventArgs e)
+        {
+            if (newer == null) return;
+            var v = newer;
+            UpdateButton.IsEnabled = CheckUpdateButton.IsEnabled = false;
+            UpdateStatus.Text = "Đang tải bản " + Updates.Show(v) + "…";
+            try
+            {
+                var fresh = await Updates.Download(v, ExePath);
+                Updates.Replace(ExePath, fresh);
+            }
+            catch (Exception ex)
+            {
+                var why = ex is UnauthorizedAccessException ? "không ghi được vào thư mục của app"
+                        : ex is TaskCanceledException ? "quá thời gian chờ" : ex.GetBaseException().Message;
+                try { System.IO.File.Delete(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(ExePath), "SmartProxy.new.exe")); } catch { }
+                UpdateStatus.Text = "Không cập nhật được: " + why + ". Bấm \"Mở trang tải bản mới\" để tải tay.";
+                Core.Log("Không cập nhật được lên " + Updates.Show(v) + ": " + why);
+                UpdateButton.IsEnabled = CheckUpdateButton.IsEnabled = true;
+                return;
+            }
+            Core.Log("Đã tải và kiểm tra bản " + Updates.Show(v) + ", đang mở lại app");
+            // the new copy waits for this one to quit, and turns the proxy back on if it was on
+            System.Diagnostics.Process.Start(ExePath, "--after " + System.Diagnostics.Process.GetCurrentProcess().Id + (running != null ? " --start" : ""));
+            Quit();
         }
 
         void Download_Click(object sender, RoutedEventArgs e) =>

@@ -864,6 +864,25 @@ static partial class Tests
         await s.WriteAsync(b, 0, b.Length);
     };
 
+    // Like GitHub(), plus a release asset: any path with /download/ gets the exe bytes. {port} in the JSON = this server.
+    static Func<TcpClient, Task> GitHubWithExe(string json, byte[] exe) => async c =>
+    {
+        var s = c.GetStream();
+        var buf = new byte[8192];
+        int n = await s.ReadAsync(buf, 0, buf.Length);
+        bool asset = Encoding.ASCII.GetString(buf, 0, n).Split('\n')[0].Contains("/download/");
+        var b = asset ? exe : Encoding.UTF8.GetBytes(json.Replace("{port}", ((IPEndPoint)c.Client.LocalEndPoint).Port.ToString()));
+        var head = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: {(asset ? "application/octet-stream" : "application/json")}\r\nContent-Length: {b.Length}\r\nConnection: close\r\n\r\n");
+        await s.WriteAsync(head, 0, head.Length);
+        await s.WriteAsync(b, 0, b.Length);
+    };
+
+    static string ReleaseJson(string tag, string url, string digest) =>
+        "{\"tag_name\":\"" + tag + "\",\"author\":{\"login\":\"x\"},\"assets\":[" +
+        "{\"name\":\"notes.txt\",\"digest\":\"sha256:" + new string('0', 64) + "\",\"browser_download_url\":\"http://x/notes.txt\"}," +
+        "{\"name\":\"SmartProxy.exe\",\"uploader\":{\"login\":\"x\",\"id\":1},\"size\":5" +
+        (digest == null ? "" : ",\"digest\":\"" + digest + "\"") + ",\"browser_download_url\":\"" + url + "\"}]}";
+
     static async Task UpdateTests()
     {
         Check(Updates.ParseTag("v1.2.0") == new Version(1, 2, 0, 0) && Updates.ParseTag("1.2") == new Version(1, 2, 0, 0)
@@ -906,8 +925,71 @@ static partial class Tests
             }
             Updates.ApiBase = "http://127.0.0.1:" + FreePort();
             Check(await ThrowsAsync<Exception>(() => Updates.Latest()), "offline: error, no crash");
+
+            // ---- one-click update: find the exe, download, check, swap ----
+            string hexA = new string('a', 64);
+            Check(Updates.ExeIn(ReleaseJson("v2.0.0", "http://h/SmartProxy.exe", "sha256:" + hexA.ToUpper())) == ("http://h/SmartProxy.exe", hexA),
+                  "release exe and its SHA-256 read from the GitHub answer (other assets, nested uploader ignored)");
+            Check(Updates.ExeIn(ReleaseJson("v2.0.0", "http://h/SmartProxy.exe", null)) == (null, null), "no digest from GitHub: no one-click update");
+            Check(Updates.ExeIn(ReleaseJson("v2.0.0", "http://h/SmartProxy.exe", "md5:abc")) == (null, null)
+                  && Updates.ExeIn("{\"tag_name\":\"v2.0.0\"}") == (null, null) && Updates.ExeIn("not json") == (null, null),
+                  "odd digest, no assets, broken JSON: no one-click update, no crash");
+
+            var me = typeof(Updates).Assembly.Location; // a real SmartProxy.exe of version Updates.Current
+            var bytes = File.ReadAllBytes(me);
+            string sha;
+            using (var h = System.Security.Cryptography.SHA256.Create()) sha = BitConverter.ToString(h.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant();
+            var dir = Path.Combine(Path.GetTempPath(), "smartproxy-upd-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            var exe = Path.Combine(dir, "SmartProxy.exe");
+            var fresh = Path.Combine(dir, "SmartProxy.new.exe");
+            try
+            {
+                string tag = "v" + Updates.Show(Updates.Current);
+                using (var gh = new Fake(GitHubWithExe(ReleaseJson(tag, "http://127.0.0.1:{port}/dl/download/v/SmartProxy.exe", "sha256:" + sha), bytes)))
+                using (var bad = new Fake(GitHubWithExe(ReleaseJson(tag, "http://127.0.0.1:{port}/dl/download/v/SmartProxy.exe", "sha256:" + hexA), bytes)))
+                using (var wrongVer = new Fake(GitHubWithExe(ReleaseJson("v99.0.0", "http://127.0.0.1:{port}/dl/download/v/SmartProxy.exe", "sha256:" + sha), bytes)))
+                {
+                    async Task<Version> latestFrom(Fake f)
+                    {
+                        Updates.ApiBase = "http://127.0.0.1:" + f.Port;
+                        return await Updates.Latest();
+                    }
+                    File.WriteAllText(exe, "old exe");
+                    var good = await latestFrom(gh);
+                    Check(Updates.ExeSha256 == sha, "Latest() keeps the release exe's hash for the update button");
+                    var got = await Updates.Download(good, exe);
+                    Check(got == fresh && File.ReadAllBytes(fresh).SequenceEqual(bytes), "download: checked file saved as SmartProxy.new.exe next to the exe");
+                    Updates.Replace(exe, fresh);
+                    Check(File.ReadAllBytes(exe).SequenceEqual(bytes) && File.ReadAllText(Updates.OldPath(exe)) == "old exe" && !File.Exists(fresh),
+                          "replace: new exe in place, old one kept as SmartProxy.old.exe");
+                    Check(Updates.OldPath(exe) == Path.Combine(dir, "SmartProxy.old.exe"), "old copy is SmartProxy.old.exe");
+
+                    File.WriteAllText(exe, "old exe 2");
+                    File.WriteAllBytes(fresh, bytes);
+                    Updates.Replace(exe, fresh);
+                    Check(File.ReadAllText(Updates.OldPath(exe)) == "old exe 2", "replace again: a leftover .old.exe is overwritten");
+                    File.WriteAllText(exe, "old exe 3");
+                    Check(Throws<IOException>(() => Updates.Replace(exe, fresh)) && File.ReadAllText(exe) == "old exe 3",
+                          "replace fails (no new file): the old exe is put back");
+
+                    await latestFrom(bad);
+                    Check(await ThrowsAsync<InvalidDataException>(() => Updates.Download(good, exe)) && !File.Exists(fresh),
+                          "wrong SHA-256: refused, nothing written");
+                    var v99 = await latestFrom(wrongVer);
+                    Check(await ThrowsAsync<InvalidDataException>(() => Updates.Download(v99, exe)) && !File.Exists(fresh),
+                          "file is not the version the release says: refused and deleted");
+                    using (var none = new Fake(GitHub(200, "{\"tag_name\":\"v99.0.0\"}")))
+                    {
+                        await latestFrom(none);
+                        Check(Updates.ExeUrl == null && await ThrowsAsync<InvalidOperationException>(() => Updates.Download(v99, exe)),
+                              "release without the exe: no download");
+                    }
+                }
+            }
+            finally { try { Directory.Delete(dir, true); } catch { } }
         }
-        finally { Updates.Repo = oldRepo; Updates.ApiBase = oldApi; }
+        finally { Updates.Repo = oldRepo; Updates.ApiBase = oldApi; Updates.ExeUrl = Updates.ExeSha256 = null; }
     }
 
     // ---------------- WinProxy ----------------

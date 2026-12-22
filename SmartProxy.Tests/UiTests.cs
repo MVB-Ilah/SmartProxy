@@ -197,6 +197,7 @@ static partial class Tests
                 client.Click("CheckUpdateButton");
                 Check(client.Wait(() => client.Text("UpdateStatus").Contains("Có phiên bản mới: 99.0.0") && client.El("DownloadButton") != null),
                       "info: 'check for updates' finds 99.0.0 and shows the download button");
+                Check(client.El("UpdateButton") == null, "release without an exe + SHA-256: no 'Cập nhật ngay', only the release page");
                 client.Select("MainTab");
                 Check(client.Wait(() => client.El("Sites") != null && client.El("VersionText") == null), "Kết nối tab brings the main page back");
                 Check(client.Wait(() => client.Value("Log").Contains("Có phiên bản mới 99.0.0")), "new version noted in the log");
@@ -334,6 +335,62 @@ static partial class Tests
                 bad.Click("QuitButton");
                 Check(bad.Proc.WaitForExit(5000), "quit button exits the app for real");
                 Check(Throws<SocketException>(() => new TcpClient("127.0.0.1", proxyPort)), "quit button: proxy port closed");
+            }
+
+            // ---- one-click update ----
+            // the exe under test pretends to be 1.0.0; the fake release is the same exe, tagged with its real version
+            var exeBytes = System.IO.File.ReadAllBytes(exe);
+            string exeSha;
+            using (var h = System.Security.Cryptography.SHA256.Create()) exeSha = BitConverter.ToString(h.ComputeHash(exeBytes)).Replace("-", "").ToLowerInvariant();
+            const string assetUrl = "http://127.0.0.1:{port}/test/SmartProxy/releases/download/v/SmartProxy.exe";
+            using (var relBad = new Fake(GitHubWithExe(ReleaseJson("v" + ver, assetUrl, "sha256:" + new string('a', 64)), exeBytes)))
+            using (var upBad = new App(exe, Path.Combine(root, "update-bad"),
+                env: new System.Collections.Generic.Dictionary<string, string> { ["SMARTPROXY_UPDATE_API"] = "http://127.0.0.1:" + relBad.Port, ["SMARTPROXY_FAKE_VERSION"] = "1.0.0" }))
+            {
+                upBad.Select("InfoTab");
+                upBad.Click("CheckUpdateButton");
+                Check(upBad.Wait(() => upBad.El("UpdateButton") != null && upBad.El("DownloadButton") != null),
+                      "update: release with exe + SHA-256 shows 'Cập nhật ngay' next to the release page button");
+                upBad.Click("UpdateButton");
+                Check(upBad.Wait(() => upBad.Text("UpdateStatus").Contains("Không cập nhật được: file tải về sai mã SHA-256")),
+                      "update: wrong SHA-256 is refused and said so");
+                Check(!upBad.Proc.HasExited && System.IO.File.ReadAllBytes(Path.Combine(upBad.Dir, "SmartProxy.exe")).SequenceEqual(exeBytes)
+                      && !System.IO.File.Exists(Path.Combine(upBad.Dir, "SmartProxy.new.exe")) && !System.IO.File.Exists(Path.Combine(upBad.Dir, "SmartProxy.old.exe")),
+                      "update: after a refused download the app keeps running, exe untouched, no files left");
+                Check(upBad.Must("UpdateButton").Current.IsEnabled, "update: button usable again after a failure");
+            }
+
+            using (var rel = new Fake(GitHubWithExe(ReleaseJson("v" + ver, assetUrl, "sha256:" + exeSha), exeBytes)))
+            {
+                var upEnv = new System.Collections.Generic.Dictionary<string, string> { ["SMARTPROXY_UPDATE_API"] = "http://127.0.0.1:" + rel.Port, ["SMARTPROXY_FAKE_VERSION"] = "1.0.0" };
+                string upDir = Path.Combine(root, "update"), upExe = Path.Combine(upDir, "SmartProxy.exe");
+                Process fresh = null;
+                try
+                {
+                    using (var up = new App(exe, upDir, env: upEnv))
+                    {
+                        up.Toggle("SetProxy");
+                        up.Type("Addr", "127.0.0.1:" + socksPort);
+                        up.Type("Port", proxyPort.ToString());
+                        up.Click("ToggleButton");
+                        Check(up.Wait(() => up.Text("StatusText") == "Đang chạy"), "update: proxy on before updating");
+                        up.Select("InfoTab");
+                        up.Click("CheckUpdateButton");
+                        up.Click("UpdateButton");
+                        Check(up.Proc.WaitForExit(15000), "update: the old copy quits after downloading");
+                        Check(up.Wait(() => (fresh = Process.GetProcessesByName("SmartProxy").FirstOrDefault(pr =>
+                              { try { return string.Equals(pr.MainModule.FileName, upExe, StringComparison.OrdinalIgnoreCase); } catch { return false; } })) != null, 10000),
+                              "update: the new copy starts from the same path");
+                        Check(up.Wait(() => !System.IO.File.Exists(Path.Combine(upDir, "SmartProxy.old.exe")), 10000)
+                              && !System.IO.File.Exists(Path.Combine(upDir, "SmartProxy.new.exe")) && System.IO.File.ReadAllBytes(upExe).SequenceEqual(exeBytes),
+                              "update: new exe in place, SmartProxy.old.exe cleaned up by the new copy");
+                        Check(up.Wait(() => { try { using (new TcpClient("127.0.0.1", proxyPort)) return true; } catch { return false; } }, 10000)
+                              && await ConnectVia(proxyPort, "127.0.0.1", origin.Port) == TlsEcho,
+                              "update: the proxy was on, so the new copy turns it back on");
+                        Check(up.File("config.ini").Contains("setproxy=0"), "update: settings kept (Windows-proxy switch still off)");
+                    }
+                }
+                finally { try { if (fresh != null && !fresh.HasExited) { fresh.Kill(); fresh.WaitForExit(5000); } } catch { } }
             }
 
             // ---- exe in a read-only folder: settings go to AppData ----

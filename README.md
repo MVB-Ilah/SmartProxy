@@ -68,9 +68,16 @@ Cách sửa:
 
 ## Phát hành bản mới (GitHub Releases)
 
-Các bản phát hành nằm ở mục **Releases** của một repo GitHub. Tab **Thông tin** trong app đọc bản mới nhất từ đó, mỗi khi bạn bấm "Kiểm tra cập nhật", 5 giây sau khi mở app, rồi cứ 24 giờ một lần. Khi có bản mới, app báo trong nhật ký và hiện chấm đỏ trên tab Thông tin. App **không tự tải hay tự thay file**: nút "Mở trang tải bản mới" chỉ mở trang release trong trình duyệt. Mỗi lần kiểm tra, app gửi đến `api.github.com` đúng một request có User-Agent `SmartProxy-update-check`, không gửi kèm dữ liệu gì khác.
+Các bản phát hành nằm ở mục **Releases** của một repo GitHub. Tab **Thông tin** trong app đọc bản mới nhất từ đó, mỗi khi bạn bấm "Kiểm tra cập nhật", 5 giây sau khi mở app, rồi cứ 24 giờ một lần. Khi có bản mới, app báo trong nhật ký và hiện chấm đỏ trên tab Thông tin. App **không tự cập nhật khi bạn chưa bấm**. Mỗi lần kiểm tra, app gửi đến `api.github.com` đúng một request có User-Agent `SmartProxy-update-check`, không gửi kèm dữ liệu gì khác.
 
-**Cập nhật lên bản mới:** tải `SmartProxy.exe` mới, chuột phải icon SmartProxy ở khay → **Thoát** (bấm × chỉ ẩn app, nên Windows sẽ báo file đang được dùng), thay file cũ bằng file mới rồi mở lại. Cài đặt và danh sách trang vẫn giữ nguyên.
+**Cập nhật lên bản mới:** bấm **Cập nhật ngay** ở tab Thông tin. App:
+1. tải `SmartProxy.exe` của bản mới vào cạnh file exe, tên `SmartProxy.new.exe`;
+2. kiểm tra mã SHA-256 mà GitHub công bố cho file đó, và kiểm tra phiên bản ghi trong file đúng là bản mới. Sai thì app xóa file tải về và giữ nguyên bản cũ;
+3. tắt proxy, trả lại proxy Windows, đổi tên file đang chạy thành `SmartProxy.old.exe`, đặt file mới vào chỗ cũ rồi mở lại app. Nếu proxy đang bật, bản mới tự bật lại. Bản mới xóa `SmartProxy.old.exe` khi khởi động.
+
+Cài đặt và danh sách trang vẫn giữ nguyên. Mã SHA-256 bắt được file hỏng hoặc bị tráo trên đường tải, nhưng cũng lấy từ GitHub, nên không chống được trường hợp tài khoản GitHub bị chiếm (muốn vậy phải ký số file exe).
+
+Nút này chỉ hiện khi bản phát hành có đính kèm `SmartProxy.exe` (GitHub tự tính SHA-256 khi tải file lên). Nếu không cập nhật được, ví dụ vì thư mục của app không ghi được, app báo lý do; khi đó bấm **Mở trang tải bản mới**, tải `SmartProxy.exe`, chuột phải icon SmartProxy ở khay → **Thoát** (bấm × chỉ ẩn app, nên Windows sẽ báo file đang được dùng), thay file cũ rồi mở lại. Bản 1.2.0 trở về trước chưa có nút này, nên phải cập nhật tay một lần.
 
 **Thiết lập một lần**
 1. Repo công khai: https://github.com/MVB-Ilah/SmartProxy (chứa cả mã nguồn). Repo phải công khai thì app mới đọc được bản mới mà không cần đăng nhập.

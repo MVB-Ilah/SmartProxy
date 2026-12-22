@@ -545,17 +545,24 @@
             <StackPanel>
               <TextBlock Text="Cập nhật" Style="{StaticResource CardTitle}"/>
               <TextBlock x:Name="UpdateStatus" Style="{StaticResource Hint}" Margin="0,4,0,10"/>
-              <WrapPanel>
-                <Button x:Name="CheckUpdateButton" Style="{StaticResource Btn}" Click="CheckUpdate_Click">
+              <WrapPanel Margin="0,0,0,-6">
+                <Button x:Name="CheckUpdateButton" Style="{StaticResource Btn}" Margin="0,0,6,6" Click="CheckUpdate_Click">
                   <StackPanel Orientation="Horizontal">
                     <TextBlock Text="&#xE72C;" FontFamily="{StaticResource Icons}" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0"/>
                     <TextBlock Text="Kiểm tra cập nhật"/>
                   </StackPanel>
                 </Button>
-                <Button x:Name="DownloadButton" Style="{StaticResource Btn}" Background="{DynamicResource Accent}" Foreground="White"
-                        BorderThickness="0" Margin="6,0,0,0" Visibility="Collapsed" Click="Download_Click">
+                <Button x:Name="UpdateButton" Style="{StaticResource Btn}" Background="{DynamicResource Accent}" Foreground="White"
+                        BorderThickness="0" Margin="0,0,6,6" Visibility="Collapsed" Click="Update_Click"
+                        ToolTip="Tải bản mới từ GitHub, kiểm tra mã SHA-256, thay file exe rồi mở lại app">
                   <StackPanel Orientation="Horizontal">
                     <TextBlock Text="&#xE896;" FontFamily="{StaticResource Icons}" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                    <TextBlock Text="Cập nhật ngay"/>
+                  </StackPanel>
+                </Button>
+                <Button x:Name="DownloadButton" Style="{StaticResource Btn}" Margin="0,0,6,6" Visibility="Collapsed" Click="Download_Click">
+                  <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="&#xE8A7;" FontFamily="{StaticResource Icons}" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0"/>
                     <TextBlock Text="Mở trang tải bản mới"/>
                   </StackPanel>
                 </Button>
