@@ -263,6 +263,7 @@ namespace SmartProxy
         public static void SetUpstream(string server, string bypass)
         {
             Upstream = null;
+            Intranet.Clear(); // learned against the previous network's proxy
             Bypass = (bypass ?? "").Split(';').Select(b => b.Trim()).Where(b => b.Length > 0).ToArray();
             var entries = (server ?? "").Split(';').Select(e => e.Trim()).ToArray();
             var s = entries.FirstOrDefault(e => e.StartsWith("https=", StringComparison.OrdinalIgnoreCase))
@@ -292,7 +293,10 @@ namespace SmartProxy
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase));
 
         // decided on the site's name: a public-IP retry for a bypassed site must stay direct too
-        internal static bool ViaProxy(string host) => Upstream != null && !Bypassed(host);
+        internal static bool ViaProxy(string host) => Upstream != null && !Bypassed(host) && !Intranet.ContainsKey(host);
+
+        // intranet sites the network's proxy turned away but that answered directly: direct from then on (a set)
+        internal static readonly ConcurrentDictionary<string, byte> Intranet = new ConcurrentDictionary<string, byte>();
 
         // shortcut: CONNECT even for port 80; a proxy that only allows CONNECT to 443 sends plain-HTTP sites via tailnet
         static async Task<TcpClient> ViaUpstream(string host, int port)
@@ -472,6 +476,22 @@ namespace SmartProxy
         }
 
         // Direct failed: if this machine's DNS gave an internal IP, try the IP public DNS gives instead.
+        // The network's proxy refused a site that this machine's DNS puts on an internal IP: an intranet site the
+        // proxy can't reach (its exception may be missing from the Windows list), so try it directly, e.g. over a VPN.
+        static async Task<(TcpClient conn, byte[] reply)?> TryInternalDirect(string host, int port, byte[] first)
+        {
+            if (IPAddress.TryParse(host, out _)) return null;
+            try
+            {
+                if (!(await SystemDns(host)).Any(IsPrivate)) return null;
+                var r = await TryDirect(host, port, first);
+                if (Intranet.TryAdd(host, 0))
+                    Log($"{host}: proxy {Upstream?.host} không vào được trang nội bộ này -> từ giờ đi thẳng (nên thêm vào ngoại lệ proxy Windows)");
+                return r;
+            }
+            catch { return null; }
+        }
+
         static async Task<(TcpClient conn, byte[] reply)?> TryPublicIp(string host, int port, byte[] first)
         {
             if (IPAddress.TryParse(host, out _)) return null;
@@ -528,9 +548,8 @@ namespace SmartProxy
             }
             catch (Exception e)
             {
-                // the network's proxy resolves names itself, so this machine's DNS answer doesn't matter there
-                var viaPublic = viaProxy ? null : await TryPublicIp(host, port, first);
-                if (viaPublic != null) return await Unblocked(host, viaPublic.Value);
+                var other = viaProxy ? await TryInternalDirect(host, port, first) : await TryPublicIp(host, port, first);
+                if (other != null) return await Unblocked(host, other.Value);
                 bool isNew = !Blocked.ContainsKey(host);
                 Blocked[host] = DateTime.UtcNow;
                 Log($"BLOCKED {host}:{port} ({e.GetType().Name}: {e.Message}) -> via tailnet");

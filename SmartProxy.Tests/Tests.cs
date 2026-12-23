@@ -518,11 +518,30 @@ static partial class Tests
                 direct.Clear();
                 Check(await ConnectVia(proxy.Port, "login.vpn.test", origin.Port) == TlsEcho && direct.SequenceEqual(new[] { "127.0.0.1" }) && corpSeen.Count == 0,
                       "company proxy + VPN exception: next visit uses the remembered public IP directly");
-                // a site via the company proxy: its DNS is the proxy's business, no public-DNS retry
-                var dnsAsked = false;
-                Core.SystemDns = h => { dnsAsked = true; return Task.FromResult(new[] { IPAddress.Parse("10.0.0.5") }); };
+                // a public site the company proxy refuses: no direct try (direct is blocked here), no public DNS, straight to tailnet
+                var publicAsked = false;
+                Core.SystemDns = h => Task.FromResult(new[] { IPAddress.Parse("93.184.216.34") });
+                Core.PublicDns = h => { publicAsked = true; return Task.FromResult(new IPAddress[0]); };
+                direct.Clear();
                 await ConnectVia(proxy.Port, "filtered.test", origin.Port);
-                Check(!dnsAsked && Core.Blocked.ContainsKey("filtered.test"), "company proxy refuses -> no public-DNS retry, straight to tailnet");
+                Check(!publicAsked && direct.Count == 0 && Core.Blocked.ContainsKey("filtered.test"),
+                      "company proxy refuses a public site -> straight to tailnet, no direct or public-DNS try");
+
+                // an intranet site whose exception went missing from the Windows list: the proxy refuses (503),
+                // this machine's DNS says internal IP -> straight over the VPN, not marked blocked
+                Reset();
+                corpSeen.Clear();
+                direct.Clear();
+                Core.SetUpstream("127.0.0.1:" + corp.Port, "*.other.test");
+                Core.SystemDns = h => Task.FromResult(new[] { IPAddress.Parse("10.2.65.10") });
+                Core.OpenDirect = Spy(direct, (h, p) => Core.Connect("127.0.0.1", p, Core.TimeoutMs)); // "the VPN" answers
+                Check(await ConnectVia(proxy.Port, "filtered.test.intra", origin.Port) == TlsEcho && corpSeen.Count == 1
+                      && direct.SequenceEqual(new[] { "filtered.test.intra" }) && !Core.Blocked.ContainsKey("filtered.test.intra"),
+                      "company proxy refuses an intranet site (internal IP) -> tried directly, page loads, not blocked");
+                corpSeen.Clear();
+                direct.Clear();
+                Check(await ConnectVia(proxy.Port, "filtered.test.intra", origin.Port) == TlsEcho && corpSeen.Count == 0 && direct.Count == 1,
+                      "next visit to that intranet site goes straight, without asking the proxy again");
 
                 Core.SetUpstream("socks=127.0.0.1:" + corp.Port, null);
                 Check(Core.Upstream == null, "upstream: socks-only setting is ignored");
