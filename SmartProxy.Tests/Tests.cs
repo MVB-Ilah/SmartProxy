@@ -403,6 +403,12 @@ static partial class Tests
             Check(await ConnectVia(proxy.Port, "127.0.0.1", origin.Port) == TlsEcho && Core.Blocked.IsEmpty,
                   "direct when the site works; nothing marked blocked");
 
+            // all addresses at once: localhost's ::1 is refused (slowly, on Windows) while 127.0.0.1 answers
+            var swc = Stopwatch.StartNew();
+            using (var c = await Core.Connect("localhost", origin.Port, 3000))
+                Check(c.Connected && swc.ElapsedMilliseconds < 800, $"connect tries every address at once ({swc.ElapsedMilliseconds} ms)");
+            Check(await ThrowsAsync<SocketException>(() => Core.Connect("localhost", FreePort(), 3000)), "connect: all addresses refused -> the refusal, not a timeout");
+
             Reset();
             Core.OpenDirect = (h, p) => h == "localhost" ? throw new SocketException(10054) : Core.Connect(h, p, Core.TimeoutMs);
             Check(await ConnectVia(proxy.Port, "localhost", origin.Port) == TlsEcho, "connect reset -> falls back to SOCKS, page still loads");
@@ -1028,12 +1034,41 @@ static partial class Tests
                 k.SetValue("ProxyEnable", 0, RegistryValueKind.DWord);
             Check(WinProxy.Current("127.0.0.1:8899") == (null, null), "Current ignores a proxy that is switched off");
 
+            File.Delete(WinProxy.BackupFile);
             using (var k = Registry.CurrentUser.CreateSubKey(testKey)) { k.SetValue("ProxyEnable", 1, RegistryValueKind.DWord); k.SetValue("ProxyServer", "127.0.0.1:8899"); }
-            Check(wp.ClearLeftover("127.0.0.1:8899"), "leftover from a crash is detected");
+            Check(wp.ClearLeftover("127.0.0.1:8899") != null, "leftover from a crash is detected");
             using (var k = Registry.CurrentUser.OpenSubKey(testKey))
-                Check((int)k.GetValue("ProxyEnable") == 0, "leftover proxy is switched off");
+                Check((int)k.GetValue("ProxyEnable") == 0, "leftover proxy is switched off (no copy on disk)");
             using (var k = Registry.CurrentUser.CreateSubKey(testKey)) { k.SetValue("ProxyEnable", 1, RegistryValueKind.DWord); k.SetValue("ProxyServer", "corp-proxy:3128"); }
-            Check(!wp.ClearLeftover("127.0.0.1:8899"), "someone else's proxy is never touched");
+            Check(wp.ClearLeftover("127.0.0.1:8899") == null, "someone else's proxy is never touched");
+
+            // power cut while on: Restore never ran, the copy on disk brings the company proxy and its exceptions back
+            using (var k = Registry.CurrentUser.CreateSubKey(testKey))
+            {
+                k.SetValue("ProxyEnable", 1, RegistryValueKind.DWord);
+                k.SetValue("ProxyServer", "http://corp-proxy:3128");
+                k.SetValue("ProxyOverride", "*.corp.local;intranet.example;10.1.2.3;<local>");
+            }
+            new WinProxy().Set("127.0.0.1:1080"); // this instance is then "killed": no Restore
+            Check(File.Exists(WinProxy.BackupFile), "Set keeps a copy of the replaced setting on disk");
+            var msg = new WinProxy().ClearLeftover("127.0.0.1:8899"); // restarted, even on another port
+            using (var k = Registry.CurrentUser.OpenSubKey(testKey))
+                Check((int)k.GetValue("ProxyEnable") == 1 && (string)k.GetValue("ProxyServer") == "http://corp-proxy:3128"
+                      && (string)k.GetValue("ProxyOverride") == "*.corp.local;intranet.example;10.1.2.3;<local>" && msg.Contains("corp-proxy"),
+                      "after a crash the company proxy and all its exceptions come back exactly");
+            Check(!File.Exists(WinProxy.BackupFile), "the copy is used once, then removed");
+
+            // the user changed the setting by hand after the crash: never overwrite that with the old copy
+            new WinProxy().Set("127.0.0.1:1080");
+            using (var k = Registry.CurrentUser.CreateSubKey(testKey)) k.SetValue("ProxyServer", "http://other-proxy:8080");
+            Check(new WinProxy().ClearLeftover("127.0.0.1:1080") == null, "a setting changed by hand since is left alone");
+            using (var k = Registry.CurrentUser.OpenSubKey(testKey))
+                Check((string)k.GetValue("ProxyServer") == "http://other-proxy:8080" && !File.Exists(WinProxy.BackupFile), "...and the stale copy is dropped");
+
+            var clean = new WinProxy();
+            clean.Set("127.0.0.1:1080");
+            clean.Restore();
+            Check(!File.Exists(WinProxy.BackupFile), "a normal turn-off removes the copy");
 
             const string exeA = @"C:\Tools\Smart Proxy\SmartProxy.exe", exeB = @"D:\other\SmartProxy.exe";
             Check(!AutoStart.IsOn(exeA), "auto-start: off when nothing is registered");

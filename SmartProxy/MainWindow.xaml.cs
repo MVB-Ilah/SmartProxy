@@ -83,8 +83,8 @@ namespace SmartProxy
 
             try
             {
-                if (winProxy.ClearLeftover("127.0.0.1:" + Port.Text.Trim()))
-                    Core.Log("Đã tắt proxy Windows còn sót lại từ lần chạy trước");
+                var leftover = winProxy.ClearLeftover("127.0.0.1:" + Port.Text.Trim());
+                if (leftover != null) Core.Log(leftover);
             }
             catch (Exception ex) { Core.Log("Không đọc được cài đặt proxy Windows: " + ex.Message); }
             // Checked/Unchecked also cover keyboard and UI Automation, Click does not

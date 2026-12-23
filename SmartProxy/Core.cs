@@ -225,20 +225,38 @@ namespace SmartProxy
 
         // ---------- network helpers ----------
 
+        // Tries every address of the name at once and keeps the first that answers: one dead address
+        // (e.g. an internal IP that a VPN's DNS lists first) must not use up the whole wait.
         internal static async Task<TcpClient> Connect(string host, int port, int timeoutMs)
         {
-            var c = new TcpClient(AddressFamily.InterNetworkV6);
-            c.Client.DualMode = true; // reach IPv4 and IPv6 sites alike
-            var t = c.ConnectAsync(host, port);
-            if (await Task.WhenAny(t, Task.Delay(timeoutMs)) != t)
+            var deadline = Task.Delay(timeoutMs);
+            IPAddress[] addrs;
+            if (IPAddress.TryParse(host, out var literal)) addrs = new[] { literal };
+            else
             {
-                c.Close();
-                throw new TimeoutException("connect timeout");
+                var dns = Dns.GetHostAddressesAsync(host);
+                if (await Task.WhenAny(dns, deadline) != dns) throw new TimeoutException("connect timeout");
+                addrs = await dns;
+                if (addrs.Length == 0) throw new SocketException(11001); // host not found
             }
-            try { await t; }
-            catch { c.Close(); throw; }
-            c.NoDelay = true;
-            return c;
+            var clients = addrs.Select(_ => new TcpClient(AddressFamily.InterNetworkV6) { Client = { DualMode = true } }).ToList(); // reach IPv4 and IPv6 alike
+            var tries = clients.Select((c, i) => c.ConnectAsync(addrs[i], port)).ToList();
+            var pending = new List<Task>(tries);
+            Exception last = null;
+            TcpClient won = null;
+            while (pending.Count > 0 && won == null)
+            {
+                var done = await Task.WhenAny(pending.Append(deadline));
+                if (done == deadline) break;
+                pending.Remove(done);
+                if (done.Status == TaskStatus.RanToCompletion) won = clients[tries.IndexOf((Task)done)];
+                else last = done.Exception?.InnerException;
+            }
+            foreach (var c in clients.Where(c => c != won)) c.Close(); // aborts the attempts still waiting
+            foreach (var t in pending) _ = t.ContinueWith(x => x.Exception, TaskContinuationOptions.OnlyOnFaulted); // observed, not rethrown
+            if (won == null) throw pending.Count > 0 || last == null ? new TimeoutException("connect timeout") : last;
+            won.NoDelay = true;
+            return won;
         }
 
         // server/bypass as Windows stores them: "host:port", "http://host:port" or "http=h:p;https=h:p"; "a.com;*.b.com;<local>"
