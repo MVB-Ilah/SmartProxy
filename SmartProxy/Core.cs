@@ -21,8 +21,10 @@ namespace SmartProxy
             Path.Combine(Environment.GetEnvironmentVariable("APPDATA") ?? Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SmartProxy"));
         public static string LearnedFile => Path.Combine(Dir, "learned.txt"); // found automatically; retested
         public static string ForcedFile => Path.Combine(Dir, "blocked.txt");  // added by hand; always via tailnet
+        public static string DirectFile => Path.Combine(Dir, "direct.txt");   // added by hand; never leaves this network
         public static readonly ConcurrentDictionary<string, DateTime> Blocked = new ConcurrentDictionary<string, DateTime>();
         public static readonly ConcurrentDictionary<string, byte> Forced = new ConcurrentDictionary<string, byte>(); // a set
+        public static readonly ConcurrentDictionary<string, byte> Direct = new ConcurrentDictionary<string, byte>(); // a set
         public static Action<string> LogSink = Console.WriteLine;  // the GUI swaps this out
         internal static Func<string, int, Task<TcpClient>> OpenDirect = (h, p) => Connect(h, p, TimeoutMs); // test hook
         // The network's own proxy (e.g. a company proxy set in Windows before we replaced it): "direct" goes through it.
@@ -56,9 +58,12 @@ namespace SmartProxy
             {
                 Directory.CreateDirectory(fallback);
                 // a list shipped next to the exe seeds AppData once; never overwrite what the user has there
-                string src = Path.Combine(exeDir, "blocked.txt"), dst = Path.Combine(fallback, "blocked.txt");
-                try { if (File.Exists(src) && !File.Exists(dst)) { File.Copy(src, dst); CopiedForced = true; } }
-                catch (Exception ce) when (ce is UnauthorizedAccessException || ce is IOException) { } // unreadable: start empty
+                foreach (var name in new[] { "blocked.txt", "direct.txt" })
+                {
+                    string src = Path.Combine(exeDir, name), dst = Path.Combine(fallback, name);
+                    try { if (File.Exists(src) && !File.Exists(dst)) { File.Copy(src, dst); if (name == "blocked.txt") CopiedForced = true; } }
+                    catch (Exception ce) when (ce is UnauthorizedAccessException || ce is IOException) { } // unreadable: start empty
+                }
                 return fallback;
             }
         }
@@ -75,6 +80,7 @@ namespace SmartProxy
         public static void LoadLists()
         {
             foreach (var h in ReadDomains(ForcedFile)) Forced[h] = 0;
+            foreach (var h in ReadDomains(DirectFile)) Direct[h] = 0;
             foreach (var h in ReadDomains(LearnedFile)) Blocked.TryAdd(h, DateTime.UtcNow); // via tailnet now, retest later
         }
 
@@ -90,11 +96,21 @@ namespace SmartProxy
                     .Concat(Forced.Keys.OrderBy(h => h)));
         }
 
-        public static bool IsForced(string host)
+        public static void SaveDirect()
         {
-            var parts = host.ToLowerInvariant().Split('.');
+            lock (saveLock)
+                File.WriteAllLines(DirectFile, new[] { "# Domains that never go via tailnet or public DNS (subdomains too), one per line. Wins over blocked.txt." }
+                    .Concat(Direct.Keys.OrderBy(h => h)));
+        }
+
+        public static bool IsForced(string host) => InList(Forced, host);
+        public static bool IsDirect(string host) => InList(Direct, host);
+
+        static bool InList(ConcurrentDictionary<string, byte> list, string host)
+        {
+            var parts = host.ToLowerInvariant().TrimEnd('.').Split('.');
             for (int i = 0; i < parts.Length; i++)
-                if (Forced.ContainsKey(string.Join(".", parts, i, parts.Length - i))) return true;
+                if (list.ContainsKey(string.Join(".", parts, i, parts.Length - i))) return true;
             return false;
         }
 
@@ -227,7 +243,8 @@ namespace SmartProxy
 
         // Tries every address of the name at once and keeps the first that answers: one dead address
         // (e.g. an internal IP that a VPN's DNS lists first) must not use up the whole wait.
-        internal static async Task<TcpClient> Connect(string host, int port, int timeoutMs)
+        // allow: checked on the very addresses connected to, so a name can't resolve to something else afterwards.
+        internal static async Task<TcpClient> Connect(string host, int port, int timeoutMs, Func<IPAddress, bool> allow = null)
         {
             var deadline = Task.Delay(timeoutMs);
             IPAddress[] addrs;
@@ -239,6 +256,7 @@ namespace SmartProxy
                 addrs = await dns;
                 if (addrs.Length == 0) throw new SocketException(11001); // host not found
             }
+            if (allow != null && (addrs = addrs.Where(allow).ToArray()).Length == 0) throw new UnauthorizedAccessException("internal address");
             var clients = addrs.Select(_ => new TcpClient(AddressFamily.InterNetworkV6) { Client = { DualMode = true } }).ToList(); // reach IPv4 and IPv6 alike
             var tries = clients.Select((c, i) => c.ConnectAsync(addrs[i], port)).ToList();
             var pending = new List<Task>(tries);
@@ -416,6 +434,19 @@ namespace SmartProxy
             catch { c.Close(); throw; }
         }
 
+        // What the remote mode must not open for the tailnet: this machine, its LAN, the company network, other tailnet machines.
+        // shortcut: goes by address range; an internal network numbered with public IPs is not recognized
+        internal static bool IsInternal(IPAddress ip)
+        {
+            if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+            var b = ip.GetAddressBytes();
+            return IsPrivate(ip) || IsTailnet(ip) || IPAddress.IsLoopback(ip) || ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal
+                   || ip.Equals(IPAddress.IPv6Any) || (b.Length == 4 && (b[0] == 0 || (b[0] == 169 && b[1] == 254)))
+                   || LocalIps().Contains(ip);
+        }
+
+        internal static Func<IPAddress, bool> ServeAllows = ip => !IsInternal(ip); // test hook: the fake sites are on loopback
+
         // ---------- split DNS (VPN) ----------
 
         internal static bool IsPrivate(IPAddress ip)
@@ -511,6 +542,7 @@ namespace SmartProxy
 
         internal static async Task<(TcpClient conn, byte[] reply)> Pick(string host, int port, byte[] first)
         {
+            if (IsDirect(host)) return await Unblocked(host, (await OpenInside(host, port, first), new byte[0]));
             bool forced = IsForced(host);
             bool known = !forced && Blocked.TryGetValue(host, out var when) && DateTime.UtcNow - when <= Retest;
             if (!forced && !known)
@@ -531,6 +563,16 @@ namespace SmartProxy
                 if (r != null) return r.Value;
                 throw;
             }
+        }
+
+        // A site on the never-detour list: this network only, whatever the answer looks like. Its name goes to no one else.
+        static async Task<TcpClient> OpenInside(string host, int port, byte[] first)
+        {
+            TcpClient c;
+            try { c = await (ViaProxy(host) ? ViaUpstream(host, port) : OpenDirect(host, port)); }
+            catch when (ViaProxy(host)) { c = await OpenDirect(host, port); } // the company proxy often can't reach intranet sites
+            if (first.Length > 0) await c.GetStream().WriteAsync(first, 0, first.Length);
+            return c;
         }
 
         // Direct, the remembered public IP, then a fresh public-DNS IP; null (site marked blocked) if none works.
@@ -668,7 +710,12 @@ namespace SmartProxy
                 if (req[1] != 1) reply[1] = 7; // command not supported
                 else
                 {
-                    try { up = await Connect(host, port, 10000); }
+                    try { up = await Connect(host, port, 10000, ServeAllows); }
+                    catch (UnauthorizedAccessException)
+                    {
+                        reply[1] = 2; // not allowed by ruleset
+                        Log($"TỪ CHỐI {host}:{port}: địa chỉ nội bộ, không mở cho tailnet");
+                    }
                     catch { reply[1] = 5; }    // connection refused
                 }
                 await s.WriteAsync(reply, 0, reply.Length);

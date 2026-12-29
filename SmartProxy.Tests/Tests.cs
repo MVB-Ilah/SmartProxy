@@ -108,6 +108,8 @@ static partial class Tests
     {
         Core.Blocked.Clear();
         Core.Forced.Clear();
+        Core.Direct.Clear();
+        Core.ServeAllows = _ => true; // the fake sites are on loopback, which the remote mode refuses
         Core.Retest = TimeSpan.FromMinutes(30);
         Core.OpenDirect = (h, p) => Core.Connect(h, p, Core.TimeoutMs);
         Core.Rerouted.Clear();
@@ -442,6 +444,36 @@ static partial class Tests
             await ConnectVia(proxy.Port, "www.example.test", 443);
             Check(calls.Count == 0, "forced domain also covers its subdomains");
 
+            // never-detour list: this network or nothing
+            Reset();
+            Core.Direct["corp.test"] = 0;
+            Check(Core.IsDirect("a.CORP.test") && Core.IsDirect("corp.test.") && !Core.IsDirect("notcorp.test"), "never-detour: subdomains, any case, no suffix mix-up");
+            Core.Forced["corp.test"] = 0;
+            Core.Blocked["www.corp.test"] = DateTime.UtcNow;
+            calls.Clear();
+            var asked = new List<string>();
+            Core.SystemDns = Answers("10.2.3.4");
+            Core.PublicDns = h => { asked.Add(h); return Task.FromResult(new[] { IPAddress.Loopback }); };
+            int socksPort = Core.SocksPort;
+            var leaked = new List<string>();
+            using (var spySocks = new Fake(c => { lock (leaked) leaked.Add("hit"); return Task.CompletedTask; }))
+            {
+                Core.SocksPort = spySocks.Port;
+                Core.OpenDirect = Spy(calls, (h, p) => throw new SocketException(10060));
+                Check(await ConnectVia(proxy.Port, "www.corp.test", 443) == "" && calls.Count == 1, "never-detour site down: fails, tried once on this network");
+                Check(leaked.Count == 0 && asked.Count == 0, "never-detour: name sent neither to the tailnet nor to public DNS, even if also in blocked.txt");
+                Core.OpenDirect = Spy(calls, (h, p) => Core.Connect("127.0.0.1", origin.Port, Core.TimeoutMs));
+                Check(await ConnectVia(proxy.Port, "www.corp.test", 443) == TlsEcho && !Core.Blocked.ContainsKey("www.corp.test"), "never-detour site up: loads directly");
+            }
+            Core.SocksPort = socksPort;
+            Reset();
+            Core.Direct["corp.test"] = 0;
+            Core.SaveDirect();
+            Core.Direct.Clear();
+            Core.LoadLists();
+            Check(Core.IsDirect("x.corp.test"), "never-detour list survives a restart (direct.txt)");
+            File.Delete(Core.DirectFile);
+
             // tailnet server down: a remembered block (maybe stale, from another network) must not lock the site out
             var gone = new TcpListener(IPAddress.Loopback, 0);
             gone.Start();
@@ -703,6 +735,28 @@ static partial class Tests
 
     static async Task SocksTests()
     {
+        foreach (var ip in new[] { "10.1.2.3", "172.16.0.1", "192.168.1.1", "127.0.0.1", "127.9.9.9", "169.254.1.1", "0.0.0.0", "100.64.0.1",
+                                   "::1", "::", "fe80::1", "fd00::1", "fd7a:115c:a1e0::1", "::ffff:10.1.2.3", "::ffff:127.0.0.1" })
+            Check(Core.IsInternal(IPAddress.Parse(ip)), $"remote mode: {ip} is internal");
+        foreach (var ip in new[] { "8.8.8.8", "117.6.146.36", "172.32.0.1", "100.128.0.1", "2606:4700::1111" })
+            Check(!Core.IsInternal(IPAddress.Parse(ip)), $"remote mode: {ip} is public");
+
+        var realRule = Core.ServeAllows; // Reset() swaps it out
+        Core.ServeAllows = ip => !Core.IsInternal(ip);
+        var hits = new List<string>();
+        using (var inside = new Fake(async c => { lock (hits) hits.Add("hit"); await TlsOrHttpEcho(c); }))
+        using (var socks = Server.StartSocks("127.0.0.1", 0))
+        {
+            var lh = Encoding.ASCII.GetBytes("localhost");
+            var rep = await SocksRequest(socks.Port, 1, new byte[] { 1, 127, 0, 0, 1 }, inside.Port);
+            Check(rep.Length == 10 && rep[1] == 2, "remote mode refuses an internal IP (code 2)");
+            lastSocks.Close();
+            rep = await SocksRequest(socks.Port, 1, new byte[] { 3, (byte)lh.Length }.Concat(lh).ToArray(), inside.Port);
+            Check(rep.Length == 10 && rep[1] == 2, "remote mode refuses a name that resolves to an internal IP");
+            lastSocks.Close();
+            Check(hits.Count == 0, "the internal service was never contacted");
+        }
+        Core.ServeAllows = realRule;
         Reset();
         using (var origin = new Fake(TlsOrHttpEcho))
         using (var origin6 = new Fake(TlsOrHttpEcho, IPAddress.IPv6Loopback))

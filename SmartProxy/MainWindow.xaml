@@ -429,7 +429,7 @@
               <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
             <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
-              <TextBlock Text="Trang đi qua tailnet" Style="{StaticResource CardTitle}"/>
+              <TextBlock Text="Danh sách trang" Style="{StaticResource CardTitle}"/>
               <Border CornerRadius="8" Background="{DynamicResource CountBack}" Padding="7,0" Margin="8,0,0,0" VerticalAlignment="Center">
                 <TextBlock x:Name="ListCount" Text="0" Foreground="{DynamicResource ChipForcedFore}" FontSize="11" FontWeight="SemiBold"/>
               </Border>
@@ -481,15 +481,17 @@
             <Grid Grid.Row="2" Margin="0,8,0,0">
               <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
               </Grid.ColumnDefinitions>
-              <TextBox x:Name="NewDomain" Tag="Thêm trang, vd example.com" ToolTip="Trang luôn đi qua tailnet (kể cả subdomain)" KeyDown="NewDomain_KeyDown"/>
-              <Button x:Name="AddButton" Grid.Column="1" Style="{StaticResource Btn}" Margin="6,0,0,0" Click="Add_Click">
-                <StackPanel Orientation="Horizontal">
-                  <TextBlock Text="&#xE710;" FontFamily="{StaticResource Icons}" FontSize="10" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                  <TextBlock Text="Thêm"/>
-                </StackPanel>
-              </Button>
+              <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+              </Grid.RowDefinitions>
+              <TextBox x:Name="NewDomain" Grid.ColumnSpan="2" Tag="Thêm trang, vd example.com" ToolTip="Áp dụng cho cả subdomain" KeyDown="NewDomain_KeyDown"/>
+              <Button x:Name="AddButton" Grid.Row="1" Style="{StaticResource Btn}" Margin="0,6,3,0" Click="Add_Click"
+                      Content="Luôn đi vòng" ToolTip="Trang này luôn đi qua tailnet"/>
+              <Button x:Name="AddDirectButton" Grid.Row="1" Grid.Column="1" Style="{StaticResource Btn}" Margin="3,6,0,0" Click="AddDirect_Click"
+                      Content="Không đi vòng" ToolTip="Dùng cho trang nội bộ: không bao giờ đi qua tailnet, không hỏi DNS công cộng"/>
             </Grid>
           </Grid>
         </Border>
@@ -575,7 +577,7 @@
           <Border Style="{StaticResource Card}">
             <StackPanel>
               <TextBlock Text="Thư mục cài đặt" Style="{StaticResource CardTitle}"/>
-              <TextBlock Text="config.ini, blocked.txt và learned.txt nằm ở đây" Style="{StaticResource Hint}" Margin="0,2,0,8"/>
+              <TextBlock Text="config.ini, blocked.txt, direct.txt và learned.txt nằm ở đây" Style="{StaticResource Hint}" Margin="0,2,0,8"/>
               <Grid>
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="*"/>

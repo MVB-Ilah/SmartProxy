@@ -91,7 +91,7 @@ static partial class Tests
     {
         Reset();
         string root = Path.Combine(Core.Dir, "ui");
-        int socksPort = FreePort(), proxyPort = FreePort();
+        int appSocksPort = FreePort(), proxyPort = FreePort();
         var ver = Updates.Show(Version.Parse(FileVersionInfo.GetVersionInfo(exe).FileVersion)); // the exe under test, not this build
         // every app started below asks this fake GitHub, never the real one
         using (var github = new Fake(GitHub(200, "{\"tag_name\":\"v99.0.0\"}")))
@@ -101,9 +101,14 @@ static partial class Tests
         Environment.SetEnvironmentVariable("SMARTPROXY_UPDATE_API", "http://127.0.0.1:" + github.Port);
         // ...and an empty fake tailnet: an app with no address must not find (and fill in) a real machine mid-test
         Environment.SetEnvironmentVariable("SMARTPROXY_TAILSCALE_STATUS", "{\"Peer\":{}}");
+        // the real app in remote mode refuses loopback, where the fake sites are, so the clients use this one (Reset() lifts the rule)
+        var remoteLog = new System.Collections.Generic.List<string>();
+        Core.LogSink = l => { lock (remoteLog) remoteLog.Add(l); };
+        using (var remote = Server.StartSocks("127.0.0.1", 0))
         using (var origin = new Fake(TlsOrHttpEcho))
         using (var server = new App(exe, Path.Combine(root, "server")))
         {
+            int socksPort = remote.Port;
             // ---- remote machine (SOCKS server) ----
             var ownIp = Core.OwnTailnetIp(Core.LocalIps());
             server.Type("Addr", "100.64.9.9:1080");
@@ -129,10 +134,14 @@ static partial class Tests
                 .GetCurrentPattern(InvokePattern.Pattern)).Invoke();
             Check(server.Wait(() => server.Text("StatusText") == "Đang tắt"), "after the error the app stays off");
 
-            server.Type("Addr", "127.0.0.1:" + socksPort);
+            server.Type("Addr", "127.0.0.1:" + appSocksPort);
             server.Click("ToggleButton");
             Check(server.Wait(() => server.Text("StatusText") == "Đang chạy"), "server: status pill shows 'Đang chạy'");
-            Check(server.Wait(() => server.Value("Log").Contains("SOCKS5 server on 127.0.0.1:" + socksPort)), "server: log shows it is listening");
+            Check(server.Wait(() => server.Value("Log").Contains("SOCKS5 server on 127.0.0.1:" + appSocksPort)), "server: log shows it is listening");
+            var refused = await SocksRequest(appSocksPort, 1, new byte[] { 1, 127, 0, 0, 1 }, origin.Port);
+            lastSocks.Close();
+            Check(refused.Length == 10 && refused[1] == 2 && server.Wait(() => server.Value("Log").Contains("TỪ CHỐI 127.0.0.1:" + origin.Port)),
+                  "server: the real app refuses an internal address and logs it");
             Check(!server.Must("Addr").Current.IsEnabled && !server.Must("ClientMode").Current.IsEnabled, "server: inputs locked while running");
 
             // ---- blocked machine (client) ----
@@ -174,13 +183,25 @@ static partial class Tests
                 Check(client.File("blocked.txt").Contains("localhost"), "added site saved to blocked.txt");
 
                 Check(await ConnectVia(proxyPort, "localhost", origin.Port) == TlsEcho, "forced site still loads");
-                Check(server.Wait(() => server.Value("Log").Contains("via localhost:" + origin.Port)), "forced site really went through the SOCKS server");
+                Check(client.Wait(() => { lock (remoteLog) return remoteLog.Any(l => l.Contains("via localhost:" + origin.Port)); }), "forced site really went through the SOCKS server");
 
                 var remove = WaitFor(() => client.Must("Sites").FindFirst(TreeScope.Descendants,
                     new PropertyCondition(AutomationElement.HelpTextProperty, "Xóa khỏi danh sách")), "remove button");
                 ((InvokePattern)remove.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
                 Check(client.Wait(() => client.Text("ListCount") == "0" && client.El("EmptyHint") != null), "× removes the site; empty hint is back");
                 Check(!client.File("blocked.txt").Contains("localhost"), "removal saved to blocked.txt");
+
+                client.Type("NewDomain", "corp.example");
+                client.Click("AddButton");
+                Check(client.Wait(() => client.File("blocked.txt").Contains("corp.example")), "'Luôn đi vòng' adds to blocked.txt");
+                client.Type("NewDomain", "corp.example");
+                client.Click("AddDirectButton");
+                Check(client.Wait(() => client.File("direct.txt").Contains("corp.example") && !client.File("blocked.txt").Contains("corp.example")
+                          && client.Text("ListCount") == "1"), "'Không đi vòng' moves the site to direct.txt");
+                Check(client.Win.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, "không vòng")) != null, "site tagged 'không vòng'");
+                ((InvokePattern)WaitFor(() => client.Must("Sites").FindFirst(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.HelpTextProperty, "Xóa khỏi danh sách")), "remove button").GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+                Check(client.Wait(() => client.Text("ListCount") == "0" && !client.File("direct.txt").Contains("corp.example")), "× removes it from direct.txt");
 
                 string before = client.File("config.ini");
                 client.Click("ThemeButton");

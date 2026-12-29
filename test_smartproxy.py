@@ -52,12 +52,16 @@ class SmartProxyTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         sp.blocked.clear()
         sp.forced.clear()
+        sp.direct.clear()
         sp.rerouted.clear()
         self.hooks = (sp.open_direct, sp.system_dns, sp.public_dns)
+        self.real_open_served = sp.open_served
+        sp.open_served = asyncio.open_connection  # the fake sites are on loopback, which --serve refuses
         sp.public_dns = answers()  # tests never query the real 1.1.1.1
         self.tmp = tempfile.TemporaryDirectory()
         sp.LEARNED_FILE = pathlib.Path(self.tmp.name, 'learned.txt')
         sp.FORCED_FILE = pathlib.Path(self.tmp.name, 'blocked.txt')
+        sp.DIRECT_FILE = pathlib.Path(self.tmp.name, 'direct.txt')
         self.servers = []
         self.origin_port = await self.start(origin)
         self.socks_port = await self.start(sp.socks_serve)
@@ -66,6 +70,7 @@ class SmartProxyTest(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         sp.open_direct, sp.system_dns, sp.public_dns = self.hooks
+        sp.open_served = self.real_open_served
         for s in self.servers:
             s.close()
         self.tmp.cleanup()
@@ -124,6 +129,33 @@ class SmartProxyTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.connect_via_proxy('localhost'), b'\x16\x16hello')
         finally:
             sp.open_direct = real
+
+    async def test_never_detour_stays_on_this_network(self):
+        sp.DIRECT_FILE.write_text('corp.test\n')
+        sp.load_lists()
+        sp.forced.add('corp.test')
+        calls, asked = [], []
+        sp.open_direct = failing_direct('www.corp.test', calls=calls)
+        sp.system_dns = answers('10.1.2.3')
+        sp.public_dns = answers('127.0.0.1', calls=asked)
+
+        async def no_socks(host, port):
+            raise AssertionError('must not use the tailnet')
+        real, sp.open_socks = sp.open_socks, no_socks
+        try:
+            with self.assertRaises(TimeoutError):
+                await sp.pick('www.corp.test', 443, b'\x16hello')
+        finally:
+            sp.open_socks = real
+        self.assertEqual((calls, asked), (['www.corp.test'], []))
+
+    async def test_serve_refuses_internal_addresses(self):
+        sp.open_served = self.real_open_served
+        for host in ('127.0.0.1', 'localhost'):
+            r, w = await asyncio.open_connection('127.0.0.1', self.socks_port)
+            w.write(b'\x05\x01\x00\x05\x01\x00\x03' + bytes([len(host)]) + host.encode() + self.origin_port.to_bytes(2, 'big'))
+            self.assertEqual((await r.readexactly(12))[3], 2, host)
+            w.close()
 
     async def test_block_page_reply_counts_as_blocked(self):
         port = await self.start(bad_origin)
@@ -218,6 +250,13 @@ class HelpersTest(unittest.TestCase):
             self.assertTrue(sp.is_private(ip), ip)
         for ip in ('117.6.146.36', '172.32.0.1', '172.15.0.1', '8.8.8.8', '127.0.0.1', '100.64.0.1', '2606:4700::1111'):
             self.assertFalse(sp.is_private(ip), ip)
+
+    def test_is_internal(self):
+        for ip in ('10.1.2.3', '192.168.1.1', '127.0.0.1', '169.254.1.1', '0.0.0.0', '100.64.0.1', '::1', 'fe80::1',
+                   'fd7a:115c:a1e0::1', '::ffff:10.1.2.3'):
+            self.assertTrue(sp.is_internal(ip), ip)
+        for ip in ('8.8.8.8', '117.6.146.36', '2606:4700::1111'):
+            self.assertFalse(sp.is_internal(ip), ip)
 
     def test_parse_dns_reply(self):
         # a.b: CNAME to c.b (pointer-compressed names), then A 117.6.146.36 and A 1.2.3.4

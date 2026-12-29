@@ -23,8 +23,10 @@ RETEST = 30 * 60      # try a learned-blocked site directly again after this man
 HERE = pathlib.Path(sys.executable if getattr(sys, 'frozen', False) else __file__).parent
 LEARNED_FILE = HERE / 'learned.txt'   # found blocked automatically; retested every RETEST
 FORCED_FILE = HERE / 'blocked.txt'    # added by hand; always via tailnet
+DIRECT_FILE = HERE / 'direct.txt'     # added by hand; never leaves this network
 blocked = {}          # host -> time it was last found blocked
 forced = set()
+direct = set()        # wins over forced
 SOCKS = None          # (host, port) of the SOCKS5 server
 # A VPN's DNS may answer with an internal IP that this VPN can't reach; the public answer often works.
 rerouted = {}         # host -> (public IP, time it was found to work)
@@ -47,6 +49,7 @@ def read_domains(path):
 
 def load_lists():
     forced.update(read_domains(FORCED_FILE))
+    direct.update(read_domains(DIRECT_FILE))
     now = time.time()  # loaded sites go via tailnet now and get retested after RETEST
     for host in read_domains(LEARNED_FILE):
         blocked.setdefault(host, now)
@@ -63,9 +66,13 @@ def save_forced():
                                + ''.join(h + '\n' for h in sorted(forced)), encoding='utf-8')
 
 
+def in_list(domains, host):
+    parts = host.lower().rstrip('.').split('.')
+    return any('.'.join(parts[i:]) in domains for i in range(len(parts)))
+
+
 def is_forced(host):
-    parts = host.lower().split('.')
-    return any('.'.join(parts[i:]) in forced for i in range(len(parts)))
+    return in_list(forced, host)
 
 
 def hostport(s, default):
@@ -132,6 +139,33 @@ def is_private(ip):
     if ip.version == 6 and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
     return any(ip in n for n in PRIVATE)
+
+
+def is_internal(ip):
+    """What --serve must not open for the tailnet: this machine, its LAN, other tailnet machines.
+    shortcut: goes by address range; an internal network numbered with public IPs is not recognized"""
+    ip = ipaddress.ip_address(ip)
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return not ip.is_global
+
+
+async def open_served(host, port):
+    """Connect for a tailnet client, to the very address that was checked (a name could resolve differently later)."""
+    ips = [ip for ip in dict.fromkeys(await system_dns(host)) if not is_internal(ip)]
+    if not ips:
+        raise PermissionError('internal address')
+    for i, ip in enumerate(ips):
+        try:
+            r, w = await asyncio.open_connection(ip, port)
+        except OSError:
+            if i == len(ips) - 1:
+                raise
+            continue
+        if w.get_extra_info('sockname')[0] == w.get_extra_info('peername')[0]:
+            w.close()
+            raise PermissionError('this machine')  # its own public IP
+        return r, w
 
 
 def query_a(host, server='1.1.1.1', timeout=2):
@@ -204,6 +238,11 @@ async def try_public_ip(host, port, first):
 
 
 async def pick(host, port, first):
+    if in_list(direct, host):  # this network only; its name goes to no one else
+        r, w = await open_direct(host, port)
+        if first:
+            w.write(first)
+        return r, w, b''
     if not is_forced(host) and time.time() - blocked.get(host, 0) > RETEST:
         alt = rerouted.get(host)
         if alt and time.time() - alt[1] < RETEST:
@@ -285,7 +324,11 @@ async def socks_serve(cr, cw):
             cw.write(b'\x05\x07\x00\x01' + bytes(6))
             return
         try:
-            ur, uw = await asyncio.wait_for(asyncio.open_connection(host, port), 10)
+            ur, uw = await asyncio.wait_for(open_served(host, port), 10)
+        except PermissionError as e:
+            log(f'REFUSED {host}:{port}: {e}, not opened to the tailnet')
+            cw.write(b'\x05\x02\x00\x01' + bytes(6))
+            return
         except Exception:
             cw.write(b'\x05\x05\x00\x01' + bytes(6))
             return

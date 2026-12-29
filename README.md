@@ -37,7 +37,8 @@ App lưu các file này ngay cạnh file exe, nên bạn có thể mang cả th�
 |---|---|
 | `config.ini` | Các ô đã nhập trong app. |
 | `learned.txt` | Trang app **tự phát hiện** bị chặn. Cứ 30 phút app thử đi thẳng lại. Hết bị chặn thì app tự xóa trang khỏi file. |
-| `blocked.txt` | Trang **luôn** đi qua tailnet, kể cả subdomain. Thêm bằng ô "Thêm" trong app, hoặc sửa file. |
+| `blocked.txt` | Trang **luôn** đi qua tailnet, kể cả subdomain. Thêm bằng nút "Luôn đi vòng" trong app, hoặc sửa file. |
+| `direct.txt` | Trang **không bao giờ** đi qua tailnet, kể cả subdomain. Dùng cho tên miền nội bộ. Thêm bằng nút "Không đi vòng" trong app, hoặc sửa file. |
 
 ## Máy ở xa là Linux (VPS)
 
@@ -51,6 +52,13 @@ python3 smartproxy.py --serve 100.101.102.103:1080
 - Với mỗi trang, app thử đi thẳng trước. Trang bị coi là chặn khi: không kết nối được, bị ngắt kết nối, không trả lời trong 4 giây, hoặc trả về thứ không phải TLS (trang chặn của nhà mạng).
 - Tên miền được phân giải DNS ở máy ở xa, nên kiểu chặn bằng DNS cũng vượt được.
 - **Khi đang bật VPN:** DNS của VPN có thể trả về IP nội bộ (10.x, 172.16–31.x, 192.168.x) mà chính VPN đó không vào được. Khi đi thẳng thất bại và IP là IP nội bộ, app hỏi DNS công cộng 1.1.1.1 rồi thử IP công cộng trước khi đi qua tailnet. Nếu vào được, app nhớ IP đó 30 phút: lần đầu chờ khoảng 4 giây, các lần sau vào ngay. Log ghi dòng `DNS <tên>: <IP nội bộ> ... -> dùng <IP công cộng>`. Bước này không đi qua máy ở xa, nên vẫn chạy khi máy đó đang tắt. Bản Python `smartproxy.py` cũng có bước này; log của nó ghi `DNS <tên>: <IP nội bộ> (local/VPN DNS) unreachable -> using <IP công cộng> (public DNS)`.
+
+## Dùng trong mạng công ty
+
+App đi vòng qua lớp chặn web, nên hãy hỏi bộ phận IT trước khi dùng trên máy hoặc mạng công ty. App có hai lớp bảo vệ, bản Python cũng có:
+
+- **Danh sách không đi vòng (`direct.txt`):** app chỉ mở các trang này qua mạng hiện tại (kể cả proxy của mạng). Trang lỗi thì báo lỗi, app không gửi tên miền tới máy ở xa hay DNS công cộng 1.1.1.1. Danh sách này thắng `blocked.txt`. App không tự biết tên miền nào là nội bộ, nên bạn phải thêm tay, ví dụ `congty.local`. Đừng thêm trang đang cần DNS công cộng để vào được khi bật VPN.
+- **Chế độ Máy ở xa không mở địa chỉ nội bộ:** app từ chối mạng riêng (10.x, 172.16–31.x, 192.168.x), chính máy đó và các máy khác trong tailnet, kể cả khi tên miền trỏ về các địa chỉ này. Nhật ký ghi `TỪ CHỐI`. Nếu mạng nội bộ dùng dải IP công cộng thì app không nhận ra, nên vẫn không nên chạy chế độ này trên máy công ty.
 
 ## Nếu mất mạng sau khi app bị tắt đột ngột
 

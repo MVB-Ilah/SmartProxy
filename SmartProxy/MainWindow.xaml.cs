@@ -389,8 +389,9 @@ namespace SmartProxy
         }
 
         void Add_Click(object sender, RoutedEventArgs e) => AddDomain();
+        void AddDirect_Click(object sender, RoutedEventArgs e) => AddDomain(direct: true);
 
-        void AddDomain()
+        void AddDomain(bool direct = false)
         {
             var d = NewDomain.Text.Trim().ToLowerInvariant();
             int i = d.IndexOf("://", StringComparison.Ordinal);
@@ -398,8 +399,19 @@ namespace SmartProxy
             d = d.Split('/')[0];
             if (d.StartsWith("*.")) d = d.Substring(2);
             if (d.Length == 0) return;
-            Core.Forced[d] = 0;
-            Core.SaveForced();
+            if (direct)
+            {
+                Core.Direct[d] = 0;
+                Core.SaveDirect();
+                if (Core.Forced.TryRemove(d, out _)) Core.SaveForced();
+                if (Core.Blocked.TryRemove(d, out _)) Core.SaveLearned();
+            }
+            else
+            {
+                Core.Forced[d] = 0;
+                Core.SaveForced();
+                if (Core.Direct.TryRemove(d, out _)) Core.SaveDirect();
+            }
             NewDomain.Clear();
             Poll();
         }
@@ -408,6 +420,7 @@ namespace SmartProxy
         {
             var host = (string)((Button)sender).Tag;
             if (Core.Forced.TryRemove(host, out _)) Core.SaveForced();
+            if (Core.Direct.TryRemove(host, out _)) Core.SaveDirect();
             if (Core.Blocked.TryRemove(host, out _)) Core.SaveLearned();
             Poll();
         }
@@ -423,9 +436,10 @@ namespace SmartProxy
                 Log.ScrollToEnd();
             }
 
-            var items = Core.Forced.Keys.OrderBy(h => h)
-                .Select(h => new SiteItem { Host = h, Kind = "luôn", Forced = true })
-                .Concat(Core.Blocked.Keys.Where(h => !Core.Forced.ContainsKey(h)).OrderBy(h => h)
+            var items = Core.Direct.Keys.OrderBy(h => h).Select(h => new SiteItem { Host = h, Kind = "không vòng" })
+                .Concat(Core.Forced.Keys.Where(h => !Core.IsDirect(h)).OrderBy(h => h)
+                    .Select(h => new SiteItem { Host = h, Kind = "luôn", Forced = true }))
+                .Concat(Core.Blocked.Keys.Where(h => !Core.Forced.ContainsKey(h) && !Core.IsDirect(h)).OrderBy(h => h)
                     .Select(h => new SiteItem { Host = h, Kind = "tự phát hiện" }))
                 .ToList();
             var key = string.Join("|", items.Select(x => x.Host + x.Kind));
