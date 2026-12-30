@@ -47,6 +47,8 @@ namespace SmartProxy
             icon.ShowBalloonTip(3000, "SmartProxy vẫn đang chạy", "Ứng dụng đã thu nhỏ xuống khay hệ thống. Bấm vào icon để mở lại.", WF.ToolTipIcon.None);
         }
 
+        public void Tip(string title, string text) => icon.ShowBalloonTip(8000, title, text, WF.ToolTipIcon.Info);
+
         static Icon WithDot(Icon baseIcon)
         {
             using (var bmp = baseIcon.ToBitmap())

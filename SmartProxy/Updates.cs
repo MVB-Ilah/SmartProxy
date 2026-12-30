@@ -1,4 +1,4 @@
-// Checks GitHub Releases for a newer version; on the user's click downloads it, checks it and swaps the exe.
+// Checks GitHub Releases for a newer version; on the user's click downloads it, checks its signature and swaps the exe.
 using System;
 using System.IO;
 using System.Linq;
@@ -18,6 +18,24 @@ namespace SmartProxy
         // env vars: the UI tests point the real exe at a fake server
         internal static string Repo = (Environment.GetEnvironmentVariable("SMARTPROXY_UPDATE_REPO") ?? DefaultRepo).Trim();
         internal static string ApiBase = Environment.GetEnvironmentVariable("SMARTPROXY_UPDATE_API") ?? "https://api.github.com";
+
+        // Public half of the release key (P-256: X then Y). The private half never goes to GitHub: tools/sign-release.ps1 signs
+        // each release with it, so someone who takes over the GitHub account still can't push an update to the machines.
+        const string ReleaseKey = "a2Bvn0U//GNL5y3jfG4LZWcawt4YBIX8srpFk74/D00hRIWSWgRdr+m4A0kvA2vHU9m/bt2FZs22BqgCtHqfBA==";
+        // the tests sign with a key of their own, honored only together with their fake server on this machine
+        static string Key => new Uri(ApiBase).IsLoopback ? Environment.GetEnvironmentVariable("SMARTPROXY_UPDATE_KEY") ?? ReleaseKey : ReleaseKey;
+
+        internal static bool Signed(byte[] data, string signature)
+        {
+            try
+            {
+                var k = Convert.FromBase64String(Key);
+                var q = new ECPoint { X = k.Take(32).ToArray(), Y = k.Skip(32).ToArray() };
+                using (var ec = ECDsa.Create(new ECParameters { Curve = ECCurve.NamedCurves.nistP256, Q = q }))
+                    return ec.VerifyData(data, Convert.FromBase64String(signature.Trim()), HashAlgorithmName.SHA256);
+            }
+            catch (Exception e) when (e is FormatException || e is CryptographicException) { return false; }
+        }
 
         public static bool Configured => Repo.Length > 0;
         // SMARTPROXY_FAKE_VERSION: the UI tests make the real exe look older, to run a whole one-click update
@@ -50,20 +68,25 @@ namespace SmartProxy
         // the release's SmartProxy.exe with its SHA-256, or (null, null) if it has none or GitHub gave no hash
         public static (string url, string sha256) ExeIn(string json)
         {
-            Rel rel;
-            try
-            {
-                using (var ms = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(json ?? "")))
-                    rel = (Rel)new System.Runtime.Serialization.Json.DataContractJsonSerializer(typeof(Rel)).ReadObject(ms);
-            }
-            catch (SerializationException) { return (null, null); }
-            var a = rel?.assets?.FirstOrDefault(x => string.Equals(x?.name, "SmartProxy.exe", StringComparison.OrdinalIgnoreCase));
+            var a = AssetIn(json, "SmartProxy.exe");
             var m = Regex.Match(a?.digest ?? "", "^sha256:([0-9a-fA-F]{64})$");
             return m.Success && a.browser_download_url != null ? (a.browser_download_url, m.Groups[1].Value.ToLowerInvariant()) : (null, null);
         }
 
-        // SmartProxy.exe of the release the last Latest() found; null = no exe with a hash, so no one-click update
-        public static string ExeUrl, ExeSha256;
+        static Asset AssetIn(string json, string name)
+        {
+            try
+            {
+                using (var ms = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(json ?? "")))
+                    return ((Rel)new System.Runtime.Serialization.Json.DataContractJsonSerializer(typeof(Rel)).ReadObject(ms))
+                        ?.assets?.FirstOrDefault(x => string.Equals(x?.name, name, StringComparison.OrdinalIgnoreCase));
+            }
+            catch (SerializationException) { return null; }
+        }
+
+        // SmartProxy.exe of the release the last Latest() found, and its signature file; null = missing, so no one-click update
+        public static string ExeUrl, ExeSha256, SigUrl;
+        public static bool CanInstall => ExeUrl != null && SigUrl != null;
 
         public static Version TagIn(string json)
         {
@@ -86,6 +109,7 @@ namespace SmartProxy
                     var json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
                     var v = TagIn(json);
                     (ExeUrl, ExeSha256) = ExeIn(json);
+                    SigUrl = AssetIn(json, "SmartProxy.exe.sig")?.browser_download_url;
                     if (v == null) throw new FormatException("tag_name của bản phát hành không phải số phiên bản (vd v1.2.0)");
                     return v;
                 }
@@ -93,20 +117,23 @@ namespace SmartProxy
         }
 
         /// <summary>Downloads the release's exe next to <paramref name="exe"/> as SmartProxy.new.exe and checks it:
-        /// the SHA-256 GitHub published, and that it really is version <paramref name="v"/>. Returns its path.</summary>
+        /// the SHA-256 GitHub published, the release key's signature, and that it really is version <paramref name="v"/>. Returns its path.</summary>
         public static async Task<string> Download(Version v, string exe)
         {
             if (ExeUrl == null) throw new InvalidOperationException("bản phát hành không có SmartProxy.exe kèm mã SHA-256");
-            string url = ExeUrl, sha = ExeSha256;
+            if (SigUrl == null) throw new InvalidDataException("bản phát hành không có chữ ký");
+            string url = ExeUrl, sha = ExeSha256, sig;
             byte[] data;
             using (var http = new HttpClient { Timeout = TimeSpan.FromMinutes(2) })
             {
                 http.DefaultRequestHeaders.UserAgent.ParseAdd("SmartProxy-update-check");
                 data = await http.GetByteArrayAsync(url).ConfigureAwait(false);
+                sig = await http.GetStringAsync(SigUrl).ConfigureAwait(false);
             }
             string got;
             using (var h = SHA256.Create()) got = BitConverter.ToString(h.ComputeHash(data)).Replace("-", "").ToLowerInvariant();
             if (got != sha) throw new InvalidDataException("file tải về sai mã SHA-256, đã bỏ");
+            if (!Signed(data, sig)) throw new InvalidDataException("chữ ký của bản mới không đúng, đã bỏ. Đừng cài bản này bằng tay cho tới khi biết rõ lý do");
             var path = Path.Combine(Path.GetDirectoryName(exe), "SmartProxy.new.exe");
             File.WriteAllBytes(path, data); // throws in a folder we cannot write: caller falls back to the release page
             Version inFile;

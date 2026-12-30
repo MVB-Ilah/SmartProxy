@@ -10,6 +10,7 @@ import asyncio
 import ipaddress
 import os
 import pathlib
+import re
 import secrets
 import shutil
 import socket
@@ -27,6 +28,8 @@ HERE = pathlib.Path(sys.executable if getattr(sys, 'frozen', False) else __file_
 LEARNED_FILE = HERE / 'learned.txt'   # found blocked automatically; retested every RETEST
 FORCED_FILE = HERE / 'blocked.txt'    # added by hand; always via tailnet
 DIRECT_FILE = HERE / 'direct.txt'     # added by hand; never leaves this network
+DEVICES_FILE = HERE / 'devices.txt'   # --serve: tailnet IPs that may use this machine, one per line
+PORTS_FILE = HERE / 'ports.txt'       # --serve: non-web ports opened again, one per line
 blocked = {}          # host -> time it was last found blocked
 forced = set()
 direct = set()        # wins over forced
@@ -37,7 +40,14 @@ PRIVATE = [ipaddress.ip_network(n) for n in ('10.0.0.0/8', '172.16.0.0/12', '192
 MAX_SERVED = 512      # --serve: connections at once, so one tailnet device can't use up this machine
 HANDSHAKE = 30        # --serve: seconds a client gets to say where it wants to go
 IDLE = 30 * 60        # --serve: a connection on which nothing moved for this many seconds is closed
-served = 0
+served = refusing = 0
+NO_HTTP_DETOUR = False  # client: never send unencrypted HTTP to the remote machine, which could read and change it
+# Not used by websites, but by worms, spam and password guessing: this machine's address must not be lent for that.
+RISKY_PORTS = {21, 22, 23, 25, 111, 135, 137, 138, 139, 389, 445, 465, 587, 636, 1433, 1521, 2049,
+               2375, 3306, 3389, 5432, 5900, 5985, 5986, 6379, 11211, 27017}
+my_public_ips = set()   # --serve: this network's public IP (the home router answers on it too)
+_my_ip = [None, 0.0]    # the last lookup of it (a task) and when; repeated every 10 minutes
+told = set()            # --serve: refused devices already in the log
 on_log = lambda line: print(line, flush=True)  # the GUI swaps this out
 _save_lock = threading.Lock()
 
@@ -124,7 +134,12 @@ async def open_socks(host, port):
     async def handshake():
         r, w = await asyncio.open_connection(*SOCKS)
         w.write(b'\x05\x01\x00')
-        if await r.readexactly(2) != b'\x05\x00':
+        auth = await r.readexactly(2)
+        if auth == b'\x05\xff':
+            w.close()
+            raise OSError('the remote machine has not allowed this one yet: press "Cho phép" in SmartProxy there, '
+                          'or add this machine\'s Tailscale IP to its devices.txt')
+        if auth != b'\x05\x00':
             raise OSError('SOCKS server refused')
         h = host.encode()  # send the name, so DNS is resolved on the unblocked side
         w.write(b'\x05\x01\x00\x03' + bytes([len(h)]) + h + struct.pack('>H', port))
@@ -176,8 +191,8 @@ def source_ip(ip):
 
 def is_internal(ip):
     """What --serve must not open for the tailnet: this machine, its LAN, other tailnet machines.
-    shortcut: goes by address range and by this machine's own IPv6 subnet; an internal network numbered with public
-    IPv4 addresses, and the home router's own public IP, are not recognized (a Tailscale ACL can block those)"""
+    shortcut: goes by address range, this machine's own IPv6 subnet and the network's public IP; an internal network
+    numbered with public IPv4 addresses is not recognized (a Tailscale ACL can block that)"""
     ip = ipaddress.ip_address(ip)
     if ip.version == 6:  # an IPv4 address carried in an IPv6 one: judge the IPv4 it leads to
         inner = ip.ipv4_mapped or ip.sixtofour
@@ -185,7 +200,7 @@ def is_internal(ip):
             inner = ipaddress.ip_address(ip.packed[12:])
         if inner:
             return is_internal(inner)
-    if not ip.is_global or ip.is_multicast:
+    if not ip.is_global or ip.is_multicast or str(ip) in my_public_ips:
         return True
     # devices at home have public IPv6 addresses: the same /64 (the size of an IPv6 LAN) = internal
     own = source_ip(ip)
@@ -200,6 +215,42 @@ def stays_inside(host):
     except ValueError:
         host = host.lower().rstrip('.')
         return '.' not in host or host.endswith(('.local', '.localhost', '.lan', '.internal', '.home.arpa'))
+
+
+def device_allowed(ip):
+    """Tailscale proves who is behind a tailnet IP, so the IP is enough. The file is read each time: no restart needed."""
+    ip = ipaddress.ip_address(ip.split('%')[0])
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if str(ip) in ('127.0.0.1', '::1') or str(ip) in read_domains(DEVICES_FILE):
+        return True
+    if ip not in told and len(told) < 100:
+        told.add(ip)
+        log(f'REFUSED device {ip}: not allowed yet. To allow it, add the line {ip} to {DEVICES_FILE}')
+    return False
+
+
+async def ask_my_ip():
+    return await asyncio.to_thread(query_a, 'myip.opendns.com', '208.67.222.222')
+
+
+async def look_up_my_ip(first):
+    try:
+        ips = set(await ask_my_ip())
+    except Exception:
+        ips = set()
+    if ips and ips != my_public_ips:
+        my_public_ips.clear()
+        my_public_ips.update(ips)
+        log(f'public IP of this network: {", ".join(sorted(ips))} (not opened to the tailnet)')
+    elif not ips and first:
+        log('could not find out the public IP of this network, so a router admin page on it is not blocked')
+
+
+async def fresh_my_ip():
+    if _my_ip[0] is None or time.monotonic() - _my_ip[1] > 600:
+        _my_ip[:] = asyncio.ensure_future(look_up_my_ip(_my_ip[0] is None)), time.monotonic()
+    await asyncio.shield(_my_ip[0])
 
 
 async def open_served(host, port):
@@ -285,13 +336,18 @@ async def try_public_ip(host, port, first):
         return None
 
 
+def is_plain_http(first):
+    return re.match(rb'[A-Z]{3,12} ', first) is not None
+
+
 async def pick(host, port, first):
     if in_list(direct, host) or stays_inside(host):  # this network only; its name goes to no one else
         r, w = await open_direct(host, port)
         if first:
             w.write(first)
         return r, w, b''
-    if not is_forced(host) and time.time() - blocked.get(host, 0) > RETEST:
+    keep_here = NO_HTTP_DETOUR and is_plain_http(first)
+    if not is_forced(host) and (keep_here or time.time() - blocked.get(host, 0) > RETEST):
         alt = rerouted.get(host)
         if alt and time.time() - alt[1] < RETEST:
             try:
@@ -313,6 +369,8 @@ async def pick(host, port, first):
             log(f'BLOCKED {host}:{port} ({e!r}) -> via tailnet')
             if new:
                 save_learned()
+    if keep_here:
+        raise OSError('unencrypted HTTP is not sent to the remote machine (--no-http-detour)')
     r, w = await open_socks(host, port)
     if first:
         w.write(first)
@@ -369,8 +427,30 @@ async def socks_request(cr, cw):
     return cmd, host, struct.unpack('>H', await cr.readexactly(2))[0]
 
 
+async def refuse(cr, cw):
+    """Says "no" in a way the other side can explain. Kept apart from MAX_SERVED, so refused devices can't fill that up."""
+    global refusing
+    refusing += 1
+    try:
+        if refusing <= 32:
+            await asyncio.wait_for(cr.readexactly(3), 2)
+            cw.write(b'\x05\xff')
+            await cw.drain()
+    except Exception:
+        pass
+    finally:
+        refusing -= 1
+        cw.close()
+
+
 async def socks_serve(cr, cw):
     global served
+    try:
+        allowed = device_allowed(cw.get_extra_info('peername')[0])
+    except Exception:  # already gone, or devices.txt can't be read
+        allowed = False
+    if not allowed:
+        return await refuse(cr, cw)
     served += 1
     uw = None
     try:
@@ -382,6 +462,11 @@ async def socks_serve(cr, cw):
         if cmd != 1:
             cw.write(b'\x05\x07\x00\x01' + bytes(6))
             return
+        if port in RISKY_PORTS and str(port) not in read_domains(PORTS_FILE):
+            log(f'REFUSED {host}:{port}: not a web port (if you need it, add {port} to {PORTS_FILE})')
+            cw.write(b'\x05\x02\x00\x01' + bytes(6))
+            return
+        await fresh_my_ip()
         try:
             ur, uw = await asyncio.wait_for(open_served(host, port), 10)
         except PermissionError as e:
@@ -436,19 +521,23 @@ async def start_client(socks, listen):
 async def start_socks_server(addr):
     check_serve_addr(addr[0])
     server = await asyncio.start_server(socks_serve, *addr)
-    log(f'SOCKS5 server on {addr[0]}:{addr[1]}')
+    log(f'SOCKS5 server on {addr[0]}:{addr[1]}, {len(read_domains(DEVICES_FILE))} devices allowed ({DEVICES_FILE})')
+    await fresh_my_ip()
     return server
 
 
 async def main():
-    global FORCED_FILE
+    global FORCED_FILE, NO_HTTP_DETOUR
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--socks', help='client mode: SOCKS5 server in tailnet, e.g. 100.101.102.103:1080')
     ap.add_argument('--listen', default='127.0.0.1:8899', help='client mode: local proxy address')
     ap.add_argument('--serve', help='server mode: listen on this Tailscale IP:port as SOCKS5')
     ap.add_argument('--blocked-file', default=str(FORCED_FILE),
                     help='domains that always go via tailnet, one per line')
+    ap.add_argument('--no-http-detour', action='store_true',
+                    help='client mode: never send unencrypted HTTP pages to the remote machine')
     a = ap.parse_args()
+    NO_HTTP_DETOUR = a.no_http_detour
     FORCED_FILE = pathlib.Path(a.blocked_file)
 
     try:

@@ -15,6 +15,12 @@ static partial class Tests
 {
     static readonly Func<string, bool> realStaysInside = Core.StaysInside; // Reset() swaps it out
 
+    // the tests sign their fake releases with a key of their own, never the real one
+    static readonly ECDsa testKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    static readonly string testPublicKey = PublicOf(testKey);
+    static string PublicOf(ECDsa k) { var q = k.ExportParameters(false).Q; return Convert.ToBase64String(q.X.Concat(q.Y).ToArray()); }
+    static string Sign(byte[] data) => Convert.ToBase64String(testKey.SignData(data, HashAlgorithmName.SHA256));
+
     static int passed, failed;
     static readonly Stopwatch sinceLast = Stopwatch.StartNew();
     static readonly List<string> failures = new List<string>();
@@ -40,6 +46,7 @@ static partial class Tests
         const string runTestKey = @"Software\SmartProxyTestRun";
         Environment.SetEnvironmentVariable("SMARTPROXY_RUN_KEY", runTestKey);
         // set both by hand: AutoStart's static fields may be initialized before the line above runs
+        Environment.SetEnvironmentVariable("SMARTPROXY_UPDATE_KEY", testPublicKey); // honored only with a fake GitHub on this machine
         AutoStart.KeyPath = runTestKey;
         AutoStart.ApprovedPath = runTestKey + @"\Approved";
         WinProxy.KeyPath = @"Software\SmartProxyTest";
@@ -64,6 +71,8 @@ static partial class Tests
             await Run("http", HttpTests);
             Console.WriteLine("SOCKS5 server");
             await Run("socks", SocksTests);
+            Console.WriteLine("Remote mode: devices, ports, public IP; plain HTTP");
+            await Run("remote", RemoteTests);
             Console.WriteLine("Load and data integrity");
             await Run("load", LoadTests);
             Console.WriteLine("Lists, files, lifecycle");
@@ -115,6 +124,12 @@ static partial class Tests
         Core.Direct.Clear();
         Core.ServeAllows = _ => true; // the fake sites are on loopback, which the remote mode refuses
         Core.StaysInside = _ => false; // ...and which never detours
+        Core.Devices.Clear();
+        Core.Waiting.Clear();
+        Core.NoHttpDetour = false;
+        Core.AskMyIp = () => Task.FromResult(new IPAddress[0]); // tests never ask the real service
+        Core.MyIpTask = null;
+        Core.MyPublicIps = new IPAddress[0];
         Core.Retest = TimeSpan.FromMinutes(30);
         Core.OpenDirect = (h, p) => Core.Connect(h, p, Core.TimeoutMs);
         Core.Rerouted.Clear();
@@ -719,13 +734,128 @@ static partial class Tests
 
     // ---------------- SOCKS server ----------------
 
-    static async Task<byte[]> SocksRequest(int socksPort, byte cmd, byte[] addr, int port)
+    static async Task RemoteTests()
     {
-        var c = new TcpClient("127.0.0.1", socksPort);
+        byte[] name(string n) => new byte[] { 3, (byte)n.Length }.Concat(Encoding.ASCII.GetBytes(n)).ToArray();
+        var logs = new List<string>();
+        var oldSink = Core.LogSink;
+        var oldStatus = Core.TailscaleJson;
+        Core.LogSink = l => { lock (logs) logs.Add(l); oldSink(l); };
+        bool logged(string part) { lock (logs) return logs.Any(l => l.Contains(part)); }
+        try
+        {
+            Reset();
+            Core.TailscaleJson = () => Task.FromResult(Status(("laptop", "127.0.0.5", true)));
+            using (var origin = new Fake(TlsOrHttpEcho))
+            using (var socks = Server.StartSocks("127.0.0.1", 0))
+            {
+                var home = new byte[] { 1, 127, 0, 0, 1 };
+                for (int i = 0; i < 2; i++)
+                {
+                    var no = await SocksRequest(socks.Port, 1, home, origin.Port, "127.0.0.5");
+                    Check(no.Length == 2 && no[1] == 0xFF, "devices: an unknown one is turned away in the greeting");
+                    lastSocks.Close();
+                }
+                for (int i = 0; i < 20 && !logged("laptop (127.0.0.5)"); i++) await Task.Delay(50);
+                Check(Core.Waiting.TryGetValue("127.0.0.5", out var who) && who == "laptop", "devices: it waits for approval under its tailnet name");
+                lock (logs) Check(logs.Count(l => l.Contains("laptop (127.0.0.5)")) == 1, "devices: logged once, not at every try");
+                Core.Devices["127.0.0.5"] = "laptop";
+                Core.SaveDevices();
+                var rep = await SocksRequest(socks.Port, 1, home, origin.Port, "127.0.0.5");
+                Check(rep.Length == 10 && rep[1] == 0, "devices: allowed -> served");
+                lastSocks.Close();
+                rep = await SocksRequest(socks.Port, 1, home, origin.Port, "127.0.0.6");
+                Check(rep.Length == 2, "devices: ...but only that one");
+                lastSocks.Close();
+                Core.Devices.Clear();
+                Core.LoadServeLists();
+                Check(Core.Devices.Count == 1 && Core.Devices["127.0.0.5"] == "laptop" && Core.DeviceAllowed(IPAddress.Parse("::ffff:127.0.0.5")), "devices: devices.txt survives a restart");
+                Core.Devices.TryRemove("127.0.0.5", out _);
+                Check(!Core.DeviceAllowed(IPAddress.Parse("127.0.0.5")), "devices: removed -> refused again");
+
+                foreach (var p in new[] { 22, 25, 445, 3389 })
+                {
+                    rep = await SocksRequest(socks.Port, 1, home, p);
+                    Check(rep.Length == 10 && rep[1] == 2 && logged("TỪ CHỐI 127.0.0.1:" + p), $"ports: {p} refused and logged");
+                    lastSocks.Close();
+                }
+                Check(Core.PortAllowed(80) && Core.PortAllowed(443) && Core.PortAllowed(5443) && Core.PortAllowed(8080), "ports: web ports, usual and unusual, stay open");
+                File.WriteAllText(Core.PortsFile, "# mine\n22\n");
+                Core.LoadServeLists();
+                Check(Core.PortAllowed(22) && !Core.PortAllowed(25), "ports: ports.txt opens just the ports it lists");
+                File.Delete(Core.PortsFile);
+                Core.LoadServeLists();
+            }
+            File.Delete(Core.DevicesFile);
+
+            using (var picky = new Fake(async c => { var s = c.GetStream(); await s.ReadAsync(new byte[8], 0, 8); await s.WriteAsync(new byte[] { 5, 0xFF }, 0, 2); }))
+            {
+                Core.SocksHost = "127.0.0.1";
+                Core.SocksPort = picky.Port;
+                string why = "";
+                try { await Core.OpenSocks("x.com", 443); } catch (IOException e) { why = e.Message; }
+                Check(why.Contains("chưa cho phép máy này"), "client: a refusal says what to do on the remote machine");
+                Check(await Core.IsSocksServer("127.0.0.1", picky.Port), "probe: a server that has not allowed this machine yet is still found");
+            }
+
+            Reset();
+            int asks = 0;
+            Core.AskMyIp = () => { asks++; return Task.FromResult(new[] { IPAddress.Parse("8.8.4.4") }); };
+            Core.ServeAllows = ip => !Core.IsInternal(ip);
+            Core.ConnectDns = h => Task.FromResult(new[] { IPAddress.Parse("8.8.4.4") });
+            try
+            {
+                using (var socks = Server.StartSocks("127.0.0.1", 0))
+                    foreach (var a in new[] { new byte[] { 1, 8, 8, 4, 4 }, name("router.example") })
+                    {
+                        var rep = await SocksRequest(socks.Port, 1, a, 80);
+                        Check(rep.Length == 10 && rep[1] == 2, "public IP of this network refused, by " + (a[0] == 1 ? "address" : "name"));
+                        lastSocks.Close();
+                    }
+            }
+            finally { Core.ConnectDns = Dns.GetHostAddressesAsync; }
+            Check(asks == 1, "public IP: asked once, then remembered");
+            Check(Core.IsInternal(IPAddress.Parse("::ffff:8.8.4.4")) && Core.IsInternal(IPAddress.Parse("64:ff9b::8.8.4.4")) && !Core.IsInternal(IPAddress.Parse("8.8.8.8")),
+                  "public IP: IPv6 spellings of it too, other addresses not");
+            Reset();
+            Core.AskMyIp = () => throw new TimeoutException("no answer");
+            await Core.FreshMyIp();
+            Check(logged("Không hỏi được IP công cộng"), "public IP: lookup failing is said, and does not stop the server");
+
+            Reset();
+            Core.NoHttpDetour = true;
+            Core.OpenDirect = (h, p) => throw new TimeoutException("blocked");
+            using (var origin = new Fake(TlsOrHttpEcho))
+            using (var socks = Server.StartSocks("127.0.0.1", 0))
+            {
+                Core.SocksHost = "127.0.0.1";
+                Core.SocksPort = socks.Port;
+                var get = Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\n\r\n");
+                Core.Forced["forced.example"] = 0;
+                foreach (var h in new[] { "localhost", "localhost", "forced.example" }) // first try, remembered as blocked, forced
+                    Check(await ThrowsAsync<IOException>(() => Core.Pick(h, origin.Port, get)), "no-HTTP option: plain page not detoured (" + h + ")");
+                Check(!logged("via localhost:" + origin.Port), "no-HTTP option: the remote machine never saw it");
+                (await Core.Pick("localhost", origin.Port, new byte[] { 0x16, 1 })).conn.Close();
+                for (int i = 0; i < 20 && !logged("via localhost:" + origin.Port); i++) await Task.Delay(50);
+                Check(logged("via localhost:" + origin.Port), "no-HTTP option: HTTPS still detours");
+                Core.NoHttpDetour = false;
+                (await Core.Pick("localhost", origin.Port, get)).conn.Close();
+                Check(true, "option off: plain pages detour as before");
+            }
+            Check(Core.IsPlainHttp(Encoding.ASCII.GetBytes("POST /x")) && !Core.IsPlainHttp(Encoding.ASCII.GetBytes("SSH-2.0-x")) && !Core.IsPlainHttp(new byte[0]), "plain HTTP told apart from other traffic");
+        }
+        finally { Core.LogSink = oldSink; Core.TailscaleJson = oldStatus; Reset(); }
+    }
+
+    static async Task<byte[]> SocksRequest(int socksPort, byte cmd, byte[] addr, int port, string from = "127.0.0.1")
+    {
+        var c = new TcpClient(new IPEndPoint(IPAddress.Parse(from), 0));
+        await c.ConnectAsync(IPAddress.Loopback, socksPort);
         var s = c.GetStream();
         await s.WriteAsync(new byte[] { 5, 1, 0 }, 0, 3);
         var auth = new byte[2];
         await s.ReadAsync(auth, 0, 2);
+        if (auth[1] != 0) { lastSocks = c; return auth; } // turned away in the greeting
         var req = new List<byte> { 5, cmd, 0 };
         req.AddRange(addr);
         req.Add((byte)(port >> 8));
@@ -1022,23 +1152,26 @@ static partial class Tests
     };
 
     // Like GitHub(), plus a release asset: any path with /download/ gets the exe bytes. {port} in the JSON = this server.
-    static Func<TcpClient, Task> GitHubWithExe(string json, byte[] exe) => async c =>
+    // sig: what SmartProxy.exe.sig holds; by default the right signature.
+    static Func<TcpClient, Task> GitHubWithExe(string json, byte[] exe, string sig = null) => async c =>
     {
         var s = c.GetStream();
         var buf = new byte[8192];
         int n = await s.ReadAsync(buf, 0, buf.Length);
-        bool asset = Encoding.ASCII.GetString(buf, 0, n).Split('\n')[0].Contains("/download/");
-        var b = asset ? exe : Encoding.UTF8.GetBytes(json.Replace("{port}", ((IPEndPoint)c.Client.LocalEndPoint).Port.ToString()));
+        var line = Encoding.ASCII.GetString(buf, 0, n).Split('\n')[0];
+        bool asset = line.Contains("/download/");
+        var b = line.Contains(".sig ") ? Encoding.ASCII.GetBytes(sig ?? Sign(exe)) : asset ? exe : Encoding.UTF8.GetBytes(json.Replace("{port}", ((IPEndPoint)c.Client.LocalEndPoint).Port.ToString()));
         var head = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: {(asset ? "application/octet-stream" : "application/json")}\r\nContent-Length: {b.Length}\r\nConnection: close\r\n\r\n");
         await s.WriteAsync(head, 0, head.Length);
         await s.WriteAsync(b, 0, b.Length);
     };
 
-    static string ReleaseJson(string tag, string url, string digest) =>
+    static string ReleaseJson(string tag, string url, string digest, bool sig = true) =>
         "{\"tag_name\":\"" + tag + "\",\"author\":{\"login\":\"x\"},\"assets\":[" +
         "{\"name\":\"notes.txt\",\"digest\":\"sha256:" + new string('0', 64) + "\",\"browser_download_url\":\"http://x/notes.txt\"}," +
         "{\"name\":\"SmartProxy.exe\",\"uploader\":{\"login\":\"x\",\"id\":1},\"size\":5" +
-        (digest == null ? "" : ",\"digest\":\"" + digest + "\"") + ",\"browser_download_url\":\"" + url + "\"}]}";
+        (digest == null ? "" : ",\"digest\":\"" + digest + "\"") + ",\"browser_download_url\":\"" + url + "\"}" +
+        (sig ? ",{\"name\":\"SmartProxy.exe.sig\",\"browser_download_url\":\"" + url + ".sig\"}" : "") + "]}";
 
     static async Task UpdateTests()
     {
@@ -1129,6 +1262,28 @@ static partial class Tests
                     File.WriteAllText(exe, "old exe 3");
                     Check(Throws<IOException>(() => Updates.Replace(exe, fresh)) && File.ReadAllText(exe) == "old exe 3",
                           "replace fails (no new file): the old exe is put back");
+
+                    // ---- signature ----
+                    using (var unsigned = new Fake(GitHubWithExe(ReleaseJson(tag, "http://127.0.0.1:{port}/dl/download/v/SmartProxy.exe", "sha256:" + sha, sig: false), bytes)))
+                    using (var forged = new Fake(GitHubWithExe(ReleaseJson(tag, "http://127.0.0.1:{port}/dl/download/v/SmartProxy.exe", "sha256:" + sha), bytes, Sign(new byte[] { 1 }))))
+                    using (var junk = new Fake(GitHubWithExe(ReleaseJson(tag, "http://127.0.0.1:{port}/dl/download/v/SmartProxy.exe", "sha256:" + sha), bytes, "<html>")))
+                    {
+                        File.Delete(fresh);
+                        await latestFrom(unsigned);
+                        Check(Updates.ExeUrl != null && !Updates.CanInstall && await ThrowsAsync<InvalidDataException>(() => Updates.Download(good, exe)) && !File.Exists(fresh),
+                              "release without a signature: no one-click update");
+                        await latestFrom(forged);
+                        Check(Updates.CanInstall && await ThrowsAsync<InvalidDataException>(() => Updates.Download(good, exe)) && !File.Exists(fresh),
+                              "right SHA-256 but wrong signature (a hijacked GitHub account): refused, nothing written");
+                        await latestFrom(junk);
+                        Check(await ThrowsAsync<InvalidDataException>(() => Updates.Download(good, exe)) && !File.Exists(fresh), "signature file that is garbage: refused");
+                    }
+                    Check(Updates.Signed(bytes, Sign(bytes)), "signature: the test key counts with a fake GitHub on this machine");
+                    foreach (var api in new[] { "https://api.github.com", "http://127.0.0.1:1@api.github.com" })
+                    {
+                        Updates.ApiBase = api;
+                        Check(!Updates.Signed(bytes, Sign(bytes)), "signature: ...and never with " + api);
+                    }
 
                     await latestFrom(bad);
                     Check(await ThrowsAsync<InvalidDataException>(() => Updates.Download(good, exe)) && !File.Exists(fresh),

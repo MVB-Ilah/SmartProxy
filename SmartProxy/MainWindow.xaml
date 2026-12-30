@@ -7,6 +7,7 @@
         UseLayoutRounding="True" SnapsToDevicePixels="True" TextOptions.TextFormattingMode="Display">
   <!-- Colors come from Theme.cs (light/dark) as DynamicResource, so switching theme recolors live. -->
   <Window.Resources>
+    <BooleanToVisibilityConverter x:Key="ShowIf"/>
     <FontFamily x:Key="Icons">Segoe MDL2 Assets</FontFamily>
 
     <Style x:Key="Card" TargetType="Border">
@@ -409,6 +410,12 @@
                 <TextBlock Text="Tự bật proxy khi đăng nhập, nằm sẵn ở khay hệ thống" Style="{StaticResource Hint}" Margin="0,1,0,0"/>
               </StackPanel>
             </CheckBox>
+            <CheckBox x:Name="NoHttp" Style="{StaticResource Switch}" Margin="0,10,12,0" Checked="NoHttp_Changed" Unchecked="NoHttp_Changed">
+              <StackPanel>
+                <TextBlock Text="Không gửi trang HTTP qua máy ở xa" FontWeight="SemiBold"/>
+                <TextBlock Text="Máy ở xa đọc được trang không mã hóa. HTTPS vẫn đi vòng" Style="{StaticResource Hint}" Margin="0,1,0,0"/>
+              </StackPanel>
+            </CheckBox>
           </UniformGrid>
         </StackPanel>
       </Border>
@@ -429,7 +436,7 @@
               <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
             <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
-              <TextBlock Text="Danh sách trang" Style="{StaticResource CardTitle}"/>
+              <TextBlock x:Name="ListTitle" Text="Danh sách trang" Style="{StaticResource CardTitle}"/>
               <Border CornerRadius="8" Background="{DynamicResource CountBack}" Padding="7,0" Margin="8,0,0,0" VerticalAlignment="Center">
                 <TextBlock x:Name="ListCount" Text="0" Foreground="{DynamicResource ChipForcedFore}" FontSize="11" FontWeight="SemiBold"/>
               </Border>
@@ -443,8 +450,13 @@
                       <ColumnDefinition Width="*"/>
                       <ColumnDefinition Width="Auto"/>
                       <ColumnDefinition Width="Auto"/>
+                      <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
-                    <TextBlock Text="{Binding Host}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                    <StackPanel VerticalAlignment="Center">
+                      <TextBlock Text="{Binding Host}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Host}"/>
+                      <TextBlock Text="{Binding Key}" FontSize="10.5" Foreground="{DynamicResource Muted}" TextTrimming="CharacterEllipsis"
+                                 Visibility="{Binding IsDevice, Converter={StaticResource ShowIf}}"/>
+                    </StackPanel>
                     <Border Grid.Column="1" CornerRadius="8" Padding="7,1" Margin="6,0" VerticalAlignment="Center">
                       <Border.Style>
                         <Style TargetType="Border">
@@ -452,6 +464,10 @@
                           <Style.Triggers>
                             <DataTrigger Binding="{Binding Forced}" Value="True">
                               <Setter Property="Background" Value="{DynamicResource ChipForcedBack}"/>
+                            </DataTrigger>
+                            <!-- the "Cho phép" button says it already; the room goes to the device's name -->
+                            <DataTrigger Binding="{Binding Pending}" Value="True">
+                              <Setter Property="Visibility" Value="Collapsed"/>
                             </DataTrigger>
                           </Style.Triggers>
                         </Style>
@@ -469,7 +485,10 @@
                         </TextBlock.Style>
                       </TextBlock>
                     </Border>
-                    <Button Grid.Column="2" Style="{StaticResource IconBtn}" Content="&#xE711;" Tag="{Binding Host}"
+                    <Button Grid.Column="2" Style="{StaticResource Btn}" Content="Cho phép" Tag="{Binding Key}" Click="Allow_Click"
+                            AutomationProperties.AutomationId="AllowButton" ToolTip="Cho thiết bị này ra Internet qua máy này"
+                            Visibility="{Binding Pending, Converter={StaticResource ShowIf}}"/>
+                    <Button Grid.Column="3" Style="{StaticResource IconBtn}" Content="&#xE711;" Tag="{Binding Key}"
                             ToolTip="Xóa khỏi danh sách" Click="Remove_Click"/>
                   </Grid>
                 </DataTemplate>
@@ -478,7 +497,7 @@
             <TextBlock x:Name="EmptyHint" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center" TextAlignment="Center"
                        TextWrapping="Wrap" Margin="8,0" Foreground="{DynamicResource Subtle}"
                        Text="Chưa có trang nào.&#x0a;App sẽ tự thêm khi phát hiện trang bị chặn."/>
-            <Grid Grid.Row="2" Margin="0,8,0,0">
+            <Grid x:Name="AddPanel" Grid.Row="2" Margin="0,8,0,0">
               <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="*"/>
@@ -556,7 +575,7 @@
                 </Button>
                 <Button x:Name="UpdateButton" Style="{StaticResource Btn}" Background="{DynamicResource Accent}" Foreground="White"
                         BorderThickness="0" Margin="0,0,6,6" Visibility="Collapsed" Click="Update_Click"
-                        ToolTip="Tải bản mới từ GitHub, kiểm tra mã SHA-256, thay file exe rồi mở lại app">
+                        ToolTip="Tải bản mới từ GitHub, kiểm tra mã SHA-256 và chữ ký, thay file exe rồi mở lại app">
                   <StackPanel Orientation="Horizontal">
                     <TextBlock Text="&#xE896;" FontFamily="{StaticResource Icons}" FontSize="11" VerticalAlignment="Center" Margin="0,0,6,0"/>
                     <TextBlock Text="Cập nhật ngay"/>
@@ -577,7 +596,7 @@
           <Border Style="{StaticResource Card}">
             <StackPanel>
               <TextBlock Text="Thư mục cài đặt" Style="{StaticResource CardTitle}"/>
-              <TextBlock Text="config.ini, blocked.txt, direct.txt và learned.txt nằm ở đây" Style="{StaticResource Hint}" Margin="0,2,0,8"/>
+              <TextBlock Text="config.ini và các danh sách .txt nằm ở đây" Style="{StaticResource Hint}" Margin="0,2,0,8"/>
               <Grid>
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="*"/>

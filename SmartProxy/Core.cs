@@ -70,6 +70,90 @@ namespace SmartProxy
             }
         }
 
+        // ---------- remote mode: who may use it, and for what ----------
+
+        public static string DevicesFile => Path.Combine(Dir, "devices.txt"); // "100.x.y.z # name", one per line
+        public static string PortsFile => Path.Combine(Dir, "ports.txt");     // non-web ports opened again, one per line
+        public static readonly ConcurrentDictionary<string, string> Devices = new ConcurrentDictionary<string, string>(); // tailnet IP -> name
+        public static readonly ConcurrentDictionary<string, string> Waiting = new ConcurrentDictionary<string, string>(); // not allowed yet; name null while it is looked up
+        static HashSet<int> openPorts = new HashSet<int>();
+
+        // Not used by websites, but by worms, spam and password guessing: this machine's address must not be lent for that.
+        static readonly HashSet<int> RiskyPorts = new HashSet<int> { 21, 22, 23, 25, 111, 135, 137, 138, 139, 389, 445, 465, 587, 636, 1433, 1521, 2049,
+            2375, 3306, 3389, 5432, 5900, 5985, 5986, 6379, 11211, 27017 };
+
+        internal static bool PortAllowed(int port) => !RiskyPorts.Contains(port) || openPorts.Contains(port);
+
+        public static void LoadServeLists()
+        {
+            if (File.Exists(DevicesFile))
+                foreach (var l in File.ReadAllLines(DevicesFile))
+                {
+                    var p = l.Split(new[] { '#' }, 2);
+                    if (IPAddress.TryParse(p[0].Trim(), out var ip)) Devices[ip.ToString()] = p.Length > 1 ? p[1].Trim() : ip.ToString();
+                }
+            openPorts = new HashSet<int>(ReadDomains(PortsFile).Select(l => int.TryParse(l, out var n) ? n : -1));
+        }
+
+        public static void SaveDevices()
+        {
+            lock (saveLock)
+                File.WriteAllLines(DevicesFile, new[] { "# Tailnet devices that may use this machine (remote mode), one IP per line." }
+                    .Concat(Devices.OrderBy(d => d.Key).Select(d => d.Key + " # " + d.Value)));
+        }
+
+        // Tailscale proves who is behind a tailnet IP, so the IP is enough to recognize a device.
+        internal static bool DeviceAllowed(IPAddress from)
+        {
+            if (from.IsIPv4MappedToIPv6) from = from.MapToIPv4();
+            var ip = from.ToString();
+            if (from.Equals(IPAddress.Loopback) || from.Equals(IPAddress.IPv6Loopback) || Devices.ContainsKey(ip)) return true;
+            if (Waiting.Count < 100 && Waiting.TryAdd(ip, null)) Announce(ip);
+            return false;
+        }
+
+        static async void Announce(string ip)
+        {
+            string name = null;
+            try { name = OnlinePeers(await TailscaleJson()).FirstOrDefault(p => p.ip == ip).name; } catch { }
+            name = new string((name ?? ip).Where(c => !char.IsControl(c)).ToArray());
+            if (Waiting.TryUpdate(ip, name, null)) Log($"Thiết bị {name} ({ip}) muốn dùng máy này nhưng chưa được cho phép");
+        }
+
+        // The home router answers on its public IP too, sometimes with its admin page. Only an outside service knows that IP.
+        internal static volatile IPAddress[] MyPublicIps = new IPAddress[0];
+        internal static Func<Task<IPAddress[]>> AskMyIp = () =>
+        {
+            var fake = Environment.GetEnvironmentVariable("SMARTPROXY_MY_IP"); // the UI tests never ask the real service
+            return fake != null ? Task.FromResult(new[] { IPAddress.Parse(fake) }) : QueryA("myip.opendns.com", "208.67.222.222", 2000);
+        };
+        internal static Task MyIpTask; // the last lookup; repeated every 10 minutes because the provider may change the IP
+        static DateTime myIpAt;
+        static readonly object myIpLock = new object();
+
+        internal static Task FreshMyIp()
+        {
+            lock (myIpLock)
+            {
+                if (MyIpTask != null && DateTime.UtcNow - myIpAt < TimeSpan.FromMinutes(10)) return MyIpTask;
+                myIpAt = DateTime.UtcNow;
+                return MyIpTask = LookUpMyIp(first: MyIpTask == null);
+            }
+        }
+
+        static async Task LookUpMyIp(bool first)
+        {
+            IPAddress[] ips;
+            try { ips = await AskMyIp(); } catch { ips = new IPAddress[0]; }
+            if (ips.Length == 0)
+            {
+                if (first) Log("Không hỏi được IP công cộng của mạng này, nên chưa chặn được trang quản trị router qua IP đó");
+                return; // keep what was known
+            }
+            if (!ips.SequenceEqual(MyPublicIps)) Log("IP công cộng của mạng này: " + string.Join(", ", ips.Select(i => i.ToString())) + " (không mở cho tailnet)");
+            MyPublicIps = ips;
+        }
+
         // ---------- lists ----------
 
         static IEnumerable<string> ReadDomains(string path) =>
@@ -84,6 +168,7 @@ namespace SmartProxy
             foreach (var h in ReadDomains(ForcedFile)) Forced[h] = 0;
             foreach (var h in ReadDomains(DirectFile)) Direct[h] = 0;
             foreach (var h in ReadDomains(LearnedFile)) Blocked.TryAdd(h, DateTime.UtcNow); // via tailnet now, retest later
+            LoadServeLists();
         }
 
         public static void SaveLearned()
@@ -212,7 +297,7 @@ namespace SmartProxy
                 .ToList();
         }
 
-        // A SOCKS5 server answers the greeting with 05 00; nothing else is sent, so the server just drops it.
+        // A SOCKS5 server answers the greeting with 05 00, or 05 FF when it has not allowed this machine yet; nothing else is sent.
         internal static async Task<bool> IsSocksServer(string ip, int port)
         {
             try
@@ -222,7 +307,7 @@ namespace SmartProxy
                     var s = c.GetStream();
                     await s.WriteAsync(new byte[] { 5, 1, 0 }, 0, 3);
                     var r = ReadExactly(s, 2);
-                    return await Task.WhenAny(r, Task.Delay(2000)) == r && r.Result[0] == 5 && r.Result[1] == 0;
+                    return await Task.WhenAny(r, Task.Delay(2000)) == r && r.Result[0] == 5 && (r.Result[1] == 0 || r.Result[1] == 0xFF);
                 }
             }
             catch { return false; }
@@ -422,6 +507,7 @@ namespace SmartProxy
         {
             await s.WriteAsync(new byte[] { 5, 1, 0 }, 0, 3);
             var auth = await ReadExactly(s, 2);
+            if (auth[0] == 5 && auth[1] == 0xFF) throw new IOException("máy ở xa chưa cho phép máy này. Mở SmartProxy trên máy ở xa và bấm \"Cho phép\"");
             if (auth[0] != 5 || auth[1] != 0) throw new IOException("SOCKS server refused");
             var h = Encoding.ASCII.GetBytes(host); // send the name, so DNS is resolved on the unblocked side
             var req = new List<byte> { 5, 1, 0, 3, (byte)h.Length };
@@ -460,11 +546,12 @@ namespace SmartProxy
         }
 
         // What the remote mode must not open for the tailnet: this machine, its LAN, the company network, other tailnet machines.
-        // shortcut: goes by address range and by the subnets this machine sits on; an internal network numbered with public
-        // IPs behind a router, and the home router's own public IP, are not recognized (a Tailscale ACL can block those)
+        // shortcut: goes by address range, the subnets this machine sits on and the network's public IP; an internal network
+        // numbered with public IPs behind another router is not recognized (a Tailscale ACL can block that)
         internal static bool IsInternal(IPAddress ip)
         {
             if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+            if (MyPublicIps.Contains(ip)) return true;
             var b = ip.GetAddressBytes();
             if (b.Length == 16)
             {
@@ -598,16 +685,23 @@ namespace SmartProxy
             catch { return null; }
         }
 
+        public static bool NoHttpDetour; // the user's choice: the remote machine could read and change unencrypted pages
+
+        internal static bool IsPlainHttp(byte[] first) =>
+            System.Text.RegularExpressions.Regex.IsMatch(Latin1.GetString(first, 0, Math.Min(first.Length, 16)), "^[A-Z]{3,12} ");
+
         internal static async Task<(TcpClient conn, byte[] reply)> Pick(string host, int port, byte[] first)
         {
             if (IsDirect(host) || StaysInside(host)) return await Unblocked(host, (await OpenInside(host, port, first), new byte[0]));
             bool forced = IsForced(host);
-            bool known = !forced && Blocked.TryGetValue(host, out var when) && DateTime.UtcNow - when <= Retest;
+            bool keepHere = NoHttpDetour && IsPlainHttp(first);
+            bool known = !forced && !keepHere && Blocked.TryGetValue(host, out var when) && DateTime.UtcNow - when <= Retest;
             if (!forced && !known)
             {
                 var r = await TryDirectWays(host, port, first);
                 if (r != null) return r.Value;
             }
+            if (keepHere) throw new IOException("trang HTTP không mã hóa, không gửi qua máy ở xa theo cài đặt của bạn");
             try
             {
                 var c = await OpenSocks(host, port);
@@ -742,11 +836,11 @@ namespace SmartProxy
             }
         }
 
-        // ---------- server side (SOCKS5, CONNECT only, no auth: the tailnet is the access control) ----------
+        // ---------- server side (SOCKS5, CONNECT only; no password: Tailscale tells who connects, devices.txt who may) ----------
 
         // One tailnet device must not be able to use up this machine: at most MaxServed connections, none of them stuck.
         internal static int MaxServed = 512, HandshakeMs = 30000, IdleMs = 30 * 60000;
-        static int served;
+        static int served, refusing;
 
         static async Task<(byte cmd, string host, int port)> SocksRequest(Stream s)
         {
@@ -766,8 +860,32 @@ namespace SmartProxy
             return (req[1], host, pb[0] << 8 | pb[1]);
         }
 
+        // Says "no" in a way the other side's app can explain. Kept apart from MaxServed, so refused devices can't fill that up.
+        static async Task Refuse(TcpClient c)
+        {
+            try
+            {
+                if (Interlocked.Increment(ref refusing) > 32) return;
+                var s = c.GetStream();
+                var hello = ReadExactly(s, 3);
+                if (await Task.WhenAny(hello, Task.Delay(2000)) != hello) return;
+                await hello;
+                await s.WriteAsync(new byte[] { 5, 0xFF }, 0, 2);
+            }
+            catch { }
+            finally
+            {
+                Interlocked.Decrement(ref refusing);
+                c.Close();
+            }
+        }
+
         internal static async Task HandleSocks(TcpClient c)
         {
+            bool allowed;
+            try { allowed = DeviceAllowed(((IPEndPoint)c.Client.RemoteEndPoint).Address); }
+            catch { c.Close(); return; } // already gone
+            if (!allowed) { await Refuse(c); return; }
             TcpClient up = null;
             int now = Interlocked.Increment(ref served);
             try
@@ -783,8 +901,14 @@ namespace SmartProxy
                 var (cmd, host, port) = await asked;
                 var reply = new byte[] { 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
                 if (cmd != 1) reply[1] = 7; // command not supported
+                else if (!PortAllowed(port))
+                {
+                    reply[1] = 2;
+                    Log($"TỪ CHỐI {host}:{port}: cổng này không dùng cho web (cần thì thêm {port} vào ports.txt)");
+                }
                 else
                 {
+                    await FreshMyIp();
                     try { up = await Connect(host, port, 10000, ServeAllows); }
                     catch (UnauthorizedAccessException)
                     {
@@ -846,6 +970,8 @@ namespace SmartProxy
         public static Server StartSocks(string host, int port)
         {
             Core.CheckServeAddr(host);
+            Core.LoadServeLists();
+            _ = Core.FreshMyIp();
             var s = new Server(IPAddress.Parse(host), port, Core.HandleSocks);
             Core.Log($"SOCKS5 server on {host}:{s.Port}");
             return s;

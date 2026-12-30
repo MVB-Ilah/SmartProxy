@@ -101,13 +101,15 @@ static partial class Tests
         Environment.SetEnvironmentVariable("SMARTPROXY_UPDATE_API", "http://127.0.0.1:" + github.Port);
         // ...and an empty fake tailnet: an app with no address must not find (and fill in) a real machine mid-test
         Environment.SetEnvironmentVariable("SMARTPROXY_TAILSCALE_STATUS", "{\"Peer\":{}}");
+        Environment.SetEnvironmentVariable("SMARTPROXY_MY_IP", "203.0.113.9"); // ...and must not ask the real service for its public IP
         // the real app in remote mode refuses loopback, where the fake sites are, so the clients use this one (Reset() lifts the rule)
         var remoteLog = new System.Collections.Generic.List<string>();
         Core.LogSink = l => { lock (remoteLog) remoteLog.Add(l); };
         Core.ConnectDns = h => h == "forced.example" ? Task.FromResult(new[] { System.Net.IPAddress.Loopback }) : System.Net.Dns.GetHostAddressesAsync(h);
         using (var remote = Server.StartSocks("127.0.0.1", 0))
         using (var origin = new Fake(TlsOrHttpEcho))
-        using (var server = new App(exe, Path.Combine(root, "server")))
+        using (var server = new App(exe, Path.Combine(root, "server"), env: new System.Collections.Generic.Dictionary<string, string>
+            { ["SMARTPROXY_TAILSCALE_STATUS"] = Status(("laptop", "127.0.0.5", true)) }))
         {
             int socksPort = remote.Port;
             // ---- remote machine (SOCKS server) ----
@@ -119,8 +121,9 @@ static partial class Tests
             server.Select("ClientMode");
             Check(server.Wait(() => server.Value("Addr") == "100.64.9.9:1080"), "back to client mode: the remote address is still there");
             server.Select("ServerMode");
-            Check(server.Wait(() => server.El("Port") == null && server.El("SetProxy") == null && server.El("Sites") == null),
-                  "server mode hides port, Windows-proxy switch and site list");
+            Check(server.Wait(() => server.El("Port") == null && server.El("SetProxy") == null && server.El("NoHttp") == null && server.El("NewDomain") == null),
+                  "server mode hides port, client switches and the box for adding sites");
+            Check(server.Text("ListTitle").Contains("Thiết bị") && server.Text("EmptyHint").Contains("Chưa có thiết bị"), "server mode: the list is about devices");
             Check(server.Text("AddrLabel").Contains("IP Tailscale"), "server mode label asks for this machine's Tailscale IP");
             Check(server.El("AutoStartBox") != null, "server mode keeps the start-with-Windows switch");
 
@@ -143,6 +146,31 @@ static partial class Tests
             lastSocks.Close();
             Check(refused.Length == 10 && refused[1] == 2 && server.Wait(() => server.Value("Log").Contains("TỪ CHỐI 127.0.0.1:" + origin.Port)),
                   "server: the real app refuses an internal address and logs it");
+            Check(server.Wait(() => server.Value("Log").Contains("IP công cộng của mạng này: 203.0.113.9")), "server: finds out this network's public IP");
+            refused = await SocksRequest(appSocksPort, 1, new byte[] { 1, 203, 0, 113, 9 }, 80);
+            lastSocks.Close();
+            Check(refused.Length == 10 && refused[1] == 2, "server: ...and refuses it");
+            refused = await SocksRequest(appSocksPort, 1, new byte[] { 1, 8, 8, 8, 8 }, 445);
+            lastSocks.Close();
+            Check(refused.Length == 10 && refused[1] == 2, "server: file-sharing port refused");
+
+            // a device nobody approved yet
+            refused = await SocksRequest(appSocksPort, 1, new byte[] { 1, 127, 0, 0, 1 }, origin.Port, "127.0.0.5");
+            lastSocks.Close();
+            Check(refused.Length == 2 && refused[1] == 0xFF, "server: a new device is turned away");
+            AutomationElement named(string n) => server.Win.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, n));
+            Check(server.Wait(() => named("laptop") != null && named("127.0.0.5") != null && server.El("AllowButton") != null), "server: it shows up by name and IP, waiting");
+            server.Click("AllowButton");
+            Check(server.Wait(() => server.File("devices.txt").Contains("127.0.0.5 # laptop") && named("được phép") != null && server.El("AllowButton") == null), "server: 'Cho phép' lets it in and saves it");
+            refused = await SocksRequest(appSocksPort, 1, new byte[] { 1, 127, 0, 0, 1 }, origin.Port, "127.0.0.5");
+            lastSocks.Close();
+            Check(refused.Length == 10, "server: the device is served now (the internal address is still refused: code " + refused.Last() + ")");
+            ((InvokePattern)WaitFor(() => server.Must("Sites").FindFirst(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.HelpTextProperty, "Xóa khỏi danh sách")), "remove button").GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+            Check(server.Wait(() => !server.File("devices.txt").Contains("127.0.0.5") && server.Text("ListCount") == "0"), "server: × takes the permission away");
+            refused = await SocksRequest(appSocksPort, 1, new byte[] { 1, 127, 0, 0, 1 }, origin.Port, "127.0.0.5");
+            lastSocks.Close();
+            Check(refused.Length == 2, "server: ...and it is turned away again");
             Check(!server.Must("Addr").Current.IsEnabled && !server.Must("ClientMode").Current.IsEnabled, "server: inputs locked while running");
 
             // ---- blocked machine (client) ----
@@ -165,6 +193,11 @@ static partial class Tests
 
                 client.Toggle("SetProxy"); // keep the real Windows setting untouched
                 Check(!client.IsOn("SetProxy"), "switch turns off");
+                Check(!client.IsOn("NoHttp"), "keeping plain HTTP off the remote machine is off at first");
+                client.Toggle("NoHttp");
+                Check(client.Wait(() => client.File("config.ini").Contains("nohttp=1")), "no-HTTP switch saved at once");
+                client.Toggle("NoHttp");
+                Check(client.Wait(() => client.File("config.ini").Contains("nohttp=0")), "no-HTTP switch off saved");
                 client.Type("Addr", "127.0.0.1:" + socksPort);
                 client.Type("Port", proxyPort.ToString());
                 client.Click("ToggleButton");
@@ -411,6 +444,18 @@ static partial class Tests
                       && !System.IO.File.Exists(Path.Combine(upBad.Dir, "SmartProxy.new.exe")) && !System.IO.File.Exists(Path.Combine(upBad.Dir, "SmartProxy.old.exe")),
                       "update: after a refused download the app keeps running, exe untouched, no files left");
                 Check(upBad.Must("UpdateButton").Current.IsEnabled, "update: button usable again after a failure");
+            }
+
+            using (var relForged = new Fake(GitHubWithExe(ReleaseJson("v" + ver, assetUrl, "sha256:" + exeSha), exeBytes, Sign(new byte[] { 1 }))))
+            using (var upForged = new App(exe, Path.Combine(root, "update-forged"),
+                env: new System.Collections.Generic.Dictionary<string, string> { ["SMARTPROXY_UPDATE_API"] = "http://127.0.0.1:" + relForged.Port, ["SMARTPROXY_FAKE_VERSION"] = "1.0.0" }))
+            {
+                upForged.Select("InfoTab");
+                upForged.Click("CheckUpdateButton");
+                upForged.Click("UpdateButton");
+                Check(upForged.Wait(() => upForged.Text("UpdateStatus").Contains("chữ ký của bản mới không đúng")), "update: a release not signed with the release key is refused and said so");
+                Check(!upForged.Proc.HasExited && System.IO.File.ReadAllBytes(Path.Combine(upForged.Dir, "SmartProxy.exe")).SequenceEqual(exeBytes)
+                      && !System.IO.File.Exists(Path.Combine(upForged.Dir, "SmartProxy.new.exe")), "update: ...nothing changed on disk");
             }
 
             using (var rel = new Fake(GitHubWithExe(ReleaseJson("v" + ver, assetUrl, "sha256:" + exeSha), exeBytes)))

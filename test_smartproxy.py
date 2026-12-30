@@ -70,6 +70,13 @@ class SmartProxyTest(unittest.IsolatedAsyncioTestCase):
         sp.LEARNED_FILE = pathlib.Path(self.tmp.name, 'learned.txt')
         sp.FORCED_FILE = pathlib.Path(self.tmp.name, 'blocked.txt')
         sp.DIRECT_FILE = pathlib.Path(self.tmp.name, 'direct.txt')
+        sp.DEVICES_FILE = pathlib.Path(self.tmp.name, 'devices.txt')
+        sp.PORTS_FILE = pathlib.Path(self.tmp.name, 'ports.txt')
+        self.real_ask = sp.ask_my_ip
+        sp.ask_my_ip = self.no_ip  # tests never ask the real service
+        sp._my_ip[:] = None, 0.0
+        sp.my_public_ips.clear()
+        sp.told.clear()
         self.servers = []
         self.origin_port = await self.start(origin)
         self.socks_port = await self.start(sp.socks_serve)
@@ -78,10 +85,98 @@ class SmartProxyTest(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         sp.open_direct, sp.system_dns, sp.public_dns = self.hooks
+        sp.ask_my_ip, sp.NO_HTTP_DETOUR = self.real_ask, False
         sp.open_served, sp.stays_inside = self.real_open_served, self.real_stays_inside
         for s in self.servers:
             s.close()
         self.tmp.cleanup()
+
+    async def no_ip(self):
+        return []
+
+    async def ask(self, host, port, source=None):
+        """One SOCKS request; returns the server's answer to the greeting and its reply code (None = closed)."""
+        r, w = await asyncio.open_connection('127.0.0.1', self.socks_port, local_addr=source and (source, 0))
+        try:
+            w.write(b'\x05\x01\x00')
+            auth = await asyncio.wait_for(r.readexactly(2), 3)
+            if auth != b'\x05\x00':
+                return auth, None
+            w.write(b'\x05\x01\x00\x03' + bytes([len(host)]) + host.encode() + port.to_bytes(2, 'big'))
+            return auth, (await asyncio.wait_for(r.readexactly(10), 3))[1]
+        finally:
+            w.close()
+
+    async def test_serve_only_allowed_devices(self):
+        logs = []
+        real_log, sp.on_log = sp.on_log, logs.append
+        try:
+            for _ in range(2):
+                self.assertEqual(await self.ask('127.0.0.1', self.origin_port, '127.0.0.5'), (b'\x05\xff', None))
+            self.assertEqual(len([l for l in logs if 'REFUSED device 127.0.0.5' in l]), 1)  # said once
+            sp.DEVICES_FILE.write_text('# mine\n127.0.0.5 # laptop\n')  # works without a restart
+            self.assertEqual(await self.ask('127.0.0.1', self.origin_port, '127.0.0.5'), (b'\x05\x00', 0))
+            self.assertEqual((await self.ask('127.0.0.1', self.origin_port, '127.0.0.6'))[0], b'\x05\xff')
+        finally:
+            sp.on_log = real_log
+        self.assertEqual((sp.served, sp.refusing), (0, 0))
+
+    async def test_client_explains_a_refusal(self):
+        async def not_you(r, w):
+            await r.readexactly(3)
+            w.write(b'\x05\xff')
+        sp.SOCKS = ('127.0.0.1', await self.start(not_you))
+        with self.assertRaisesRegex(OSError, 'not allowed this one'):
+            await sp.open_socks('x.com', 443)
+
+    async def test_serve_refuses_risky_ports(self):
+        tried = []
+
+        async def fake_open(host, port):
+            tried.append(port)
+            raise OSError('down')
+        sp.open_served = fake_open
+        for port, code in ((22, 2), (25, 2), (445, 2), (3389, 2), (443, 5), (5443, 5)):
+            self.assertEqual((await self.ask('example.com', port))[1], code, port)
+        sp.PORTS_FILE.write_text('22\n')
+        self.assertEqual((await self.ask('example.com', 22))[1], 5)
+        self.assertEqual(tried, [443, 5443, 22])
+
+    async def test_serve_refuses_own_public_ip(self):
+        asked = []
+
+        async def mine():
+            asked.append(1)
+            return ['8.8.4.4']
+        sp.ask_my_ip = mine
+        sp.open_served = self.real_open_served
+        sp.system_dns = answers('8.8.4.4')
+        for host in ('router.example', '8.8.4.4'):
+            self.assertEqual((await self.ask(host, 80))[1], 2, host)
+        self.assertEqual(len(asked), 1)  # remembered
+        self.assertTrue(sp.is_internal('::ffff:8.8.4.4'))
+        self.assertFalse(sp.is_internal('8.8.8.8'))
+
+    async def test_no_http_detour(self):
+        sp.NO_HTTP_DETOUR = True
+        sp.open_direct = failing_direct('localhost')
+        used = []
+        real = sp.open_socks
+
+        async def spy(host, port):
+            used.append(host)
+            return await real(host, port)
+        sp.open_socks = spy
+        try:
+            sp.forced.add('forced.test')
+            for host in ('localhost', 'localhost', 'forced.test'):
+                with self.assertRaisesRegex(OSError, 'unencrypted'):
+                    await sp.pick(host, self.origin_port, b'GET / HTTP/1.1\r\n\r\n')
+            self.assertEqual(used, [])
+            self.assertEqual(await self.connect_via_proxy('localhost'), b'\x16\x16hello')  # TLS still detours
+            self.assertEqual(used, ['localhost'])
+        finally:
+            sp.open_socks = real
 
     async def start(self, handler):
         s = await asyncio.start_server(handler, '127.0.0.1', 0)

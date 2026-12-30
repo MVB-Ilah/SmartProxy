@@ -16,8 +16,11 @@ namespace SmartProxy
     public sealed class SiteItem
     {
         public string Host { get; set; }
+        public string Key { get; set; }      // what the buttons act on: the site, or a device's IP
         public string Kind { get; set; }
         public bool Forced { get; set; }
+        public bool IsDevice { get; set; }
+        public bool Pending { get; set; }    // a device not allowed yet
     }
 
     public partial class MainWindow : Window
@@ -198,7 +201,8 @@ namespace SmartProxy
                     newer = latest;
                     UpdateStatus.Text = "Có phiên bản mới: " + Updates.Show(latest) + " (bạn đang dùng " + cur + ").";
                     DownloadButton.Visibility = UpdateDot.Visibility = Visibility.Visible;
-                    UpdateButton.Visibility = Updates.ExeUrl != null ? Visibility.Visible : Visibility.Collapsed;
+                    UpdateButton.Visibility = Updates.CanInstall ? Visibility.Visible : Visibility.Collapsed;
+                    if (!Updates.CanInstall) UpdateStatus.Text += " Bản này không có chữ ký nên app không tự cài được.";
                 }
                 else
                     UpdateStatus.Text = latest == null ? "Chưa có bản phát hành nào trên GitHub." : "Bạn đang dùng phiên bản mới nhất (" + cur + ").";
@@ -268,13 +272,13 @@ namespace SmartProxy
                 if (!(System.Net.IPAddress.TryParse(HostOf(text), out var ip) && Core.LocalIps().Contains(ip))) Addr.Text = own + ":" + port;
             }
             if (client) FindServer();
-            var vis = client ? Visibility.Visible : Visibility.Collapsed;
-            PortPanel.Visibility = SetProxy.Visibility = ListCard.Visibility = Splitter.Visibility = vis;
+            PortPanel.Visibility = SetProxy.Visibility = NoHttp.Visibility = AddPanel.Visibility = client ? Visibility.Visible : Visibility.Collapsed;
             PortColumn.Width = new GridLength(client ? 96 : 0);
-            // server mode: no site list, the log takes the whole width
-            ListCol.Width = new GridLength(client ? 1 : 0, GridUnitType.Star);
-            ListCol.MinWidth = client ? 220 : 0;
-            SplitCol.Width = new GridLength(client ? 10 : 0);
+            // the list shows sites here, and on the remote machine the devices that may use it
+            ListTitle.Text = client ? "Danh sách trang" : "Thiết bị được dùng máy này";
+            EmptyHint.Text = client ? "Chưa có trang nào.\nApp sẽ tự thêm khi phát hiện trang bị chặn."
+                                    : "Chưa có thiết bị nào.\nKhi máy bị chặn kết nối tới, nó hiện ở đây để bạn cho phép.";
+            Poll();
         }
 
         static string HostOf(string text)
@@ -434,9 +438,56 @@ namespace SmartProxy
             Poll();
         }
 
+        void Allow_Click(object sender, RoutedEventArgs e)
+        {
+            var ip = (string)((Button)sender).Tag;
+            if (!Core.Waiting.TryRemove(ip, out var name)) return;
+            Core.Devices[ip] = name ?? ip;
+            Core.SaveDevices();
+            Core.Log($"Đã cho phép {name} ({ip}) dùng máy này");
+            Poll();
+        }
+
+        void NoHttp_Changed(object sender, RoutedEventArgs e)
+        {
+            Core.NoHttpDetour = NoHttp.IsChecked == true;
+            if (IsLoaded) SaveConfig(); // not while the settings are being loaded
+        }
+
+        readonly HashSet<string> announced = new HashSet<string>(); // devices the tray already told about
+
+        List<SiteItem> DeviceItems()
+        {
+            var waiting = Core.Waiting.Where(d => d.Value != null).OrderBy(d => d.Value).ToList(); // null: its name is still being looked up
+            foreach (var d in waiting.Where(d => announced.Add(d.Key)))
+                tray.Tip("Thiết bị mới muốn dùng máy này", $"{d.Value} ({d.Key}). Mở SmartProxy để cho phép hoặc bỏ qua.");
+            return waiting.Select(d => new SiteItem { Host = d.Value, Key = d.Key, Kind = "chờ duyệt", IsDevice = true, Pending = true })
+                .Concat(Core.Devices.OrderBy(d => d.Value).Select(d => new SiteItem { Host = d.Value, Key = d.Key, Kind = "được phép", IsDevice = true, Forced = true }))
+                .ToList();
+        }
+
+        static List<SiteItem> SiteItems() =>
+            Core.Direct.Keys.OrderBy(h => h).Select(h => new SiteItem { Host = h, Key = h, Kind = "không vòng" })
+                .Concat(Core.Forced.Keys.Where(h => !Core.IsDirect(h)).OrderBy(h => h)
+                    .Select(h => new SiteItem { Host = h, Key = h, Kind = "luôn", Forced = true }))
+                .Concat(Core.Blocked.Keys.Where(h => !Core.Forced.ContainsKey(h) && !Core.IsDirect(h)).OrderBy(h => h)
+                    .Select(h => new SiteItem { Host = h, Key = h, Kind = "tự phát hiện" }))
+                .ToList();
+
         void Remove_Click(object sender, RoutedEventArgs e)
         {
             var host = (string)((Button)sender).Tag;
+            if (ServerMode.IsChecked == true)
+            {
+                Core.Waiting.TryRemove(host, out _); // comes back if the device tries again
+                if (Core.Devices.TryRemove(host, out var name))
+                {
+                    Core.SaveDevices();
+                    Core.Log($"Không cho {name} ({host}) dùng máy này nữa");
+                }
+                Poll();
+                return;
+            }
             if (Core.Forced.TryRemove(host, out _)) Core.SaveForced();
             if (Core.Direct.TryRemove(host, out _)) Core.SaveDirect();
             if (Core.Blocked.TryRemove(host, out _)) Core.SaveLearned();
@@ -454,13 +505,8 @@ namespace SmartProxy
                 Log.ScrollToEnd();
             }
 
-            var items = Core.Direct.Keys.OrderBy(h => h).Select(h => new SiteItem { Host = h, Kind = "không vòng" })
-                .Concat(Core.Forced.Keys.Where(h => !Core.IsDirect(h)).OrderBy(h => h)
-                    .Select(h => new SiteItem { Host = h, Kind = "luôn", Forced = true }))
-                .Concat(Core.Blocked.Keys.Where(h => !Core.Forced.ContainsKey(h) && !Core.IsDirect(h)).OrderBy(h => h)
-                    .Select(h => new SiteItem { Host = h, Kind = "tự phát hiện" }))
-                .ToList();
-            var key = string.Join("|", items.Select(x => x.Host + x.Kind));
+            var items = ServerMode.IsChecked == true ? DeviceItems() : SiteItems();
+            var key = string.Join("|", items.Select(x => x.Host + x.Key + x.Kind));
             if (key == shownKey) return;
             shownKey = key;
             Sites.ItemsSource = items;
@@ -481,6 +527,7 @@ namespace SmartProxy
             if (kv.TryGetValue("addr", out var a)) Addr.Text = a;
             if (kv.TryGetValue("port", out var port)) Port.Text = port;
             if (kv.TryGetValue("setproxy", out var sp)) SetProxy.IsChecked = sp == "1";
+            if (kv.TryGetValue("nohttp", out var nh)) NoHttp.IsChecked = nh == "1";
             if (kv.TryGetValue("theme", out var t) && (t == "dark" || t == "light")) themeSetting = t;
         }
 
@@ -492,6 +539,7 @@ namespace SmartProxy
                 "addr=" + (Addr.Text.Trim() == suggested.addr ? "" : Addr.Text.Trim()), // not accepted yet: ask again next time
                 "port=" + Port.Text.Trim(),
                 "setproxy=" + (SetProxy.IsChecked == true ? "1" : "0"),
+                "nohttp=" + (NoHttp.IsChecked == true ? "1" : "0"),
             };
             if (themeSetting != null) lines.Add("theme=" + themeSetting);
             File.WriteAllLines(ConfigFile, lines);
