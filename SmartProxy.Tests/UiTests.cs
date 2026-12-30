@@ -104,13 +104,14 @@ static partial class Tests
         // the real app in remote mode refuses loopback, where the fake sites are, so the clients use this one (Reset() lifts the rule)
         var remoteLog = new System.Collections.Generic.List<string>();
         Core.LogSink = l => { lock (remoteLog) remoteLog.Add(l); };
+        Core.ConnectDns = h => h == "forced.example" ? Task.FromResult(new[] { System.Net.IPAddress.Loopback }) : System.Net.Dns.GetHostAddressesAsync(h);
         using (var remote = Server.StartSocks("127.0.0.1", 0))
         using (var origin = new Fake(TlsOrHttpEcho))
         using (var server = new App(exe, Path.Combine(root, "server")))
         {
             int socksPort = remote.Port;
             // ---- remote machine (SOCKS server) ----
-            var ownIp = Core.OwnTailnetIp(Core.LocalIps());
+            var ownIp = Core.OwnTailnetIp(Core.TailscaleIps());
             server.Type("Addr", "100.64.9.9:1080");
             server.Select("ServerMode");
             Check(server.Wait(() => server.Value("Addr") == (ownIp == null ? "" : ownIp + ":1080")),
@@ -167,29 +168,32 @@ static partial class Tests
                 client.Type("Addr", "127.0.0.1:" + socksPort);
                 client.Type("Port", proxyPort.ToString());
                 client.Click("ToggleButton");
-                Check(client.Wait(() => client.Text("StatusText") == "Đang chạy"), "client: status pill shows 'Đang chạy'");
+                bool on = client.Wait(() => client.Text("StatusText") == "Đang chạy");
+                Check(on, "client: status pill shows 'Đang chạy'");
+                if (!on) Console.WriteLine("       the app says: " + string.Join(" | ", client.Win.FindAll(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text)).Cast<AutomationElement>().Select(e => e.Current.Name).Take(5)) + " / log: " + client.Value("Log"));
                 Check(client.Wait(() => client.Text("ToggleText") == "Tắt"), "client: big button now says 'Tắt'");
                 Check(!client.Must("Addr").Current.IsEnabled && !client.Must("Port").Current.IsEnabled, "client: inputs locked while running");
 
                 Check(await ConnectVia(proxyPort, "127.0.0.1", origin.Port) == TlsEcho, "client: a working site loads directly through the app");
 
-                client.Type("NewDomain", "https://LocalHost/some/page");
+                client.Type("NewDomain", "https://Forced.Example/some/page");
                 client.Click("AddButton");
                 Check(client.Wait(() => client.Text("ListCount") == "1"), "adding a pasted URL adds one site");
-                Check(client.Wait(() => client.Win.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, "localhost")) != null),
-                      "list shows 'localhost' (URL trimmed, lower-cased)");
+                Check(client.Wait(() => client.Win.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, "forced.example")) != null),
+                      "list shows 'forced.example' (URL trimmed, lower-cased)");
                 Check(client.Win.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, "luôn")) != null, "site tagged 'luôn'");
                 Check(client.Value("NewDomain") == "", "input box cleared after adding");
-                Check(client.File("blocked.txt").Contains("localhost"), "added site saved to blocked.txt");
+                Check(client.File("blocked.txt").Contains("forced.example"), "added site saved to blocked.txt");
 
-                Check(await ConnectVia(proxyPort, "localhost", origin.Port) == TlsEcho, "forced site still loads");
-                Check(client.Wait(() => { lock (remoteLog) return remoteLog.Any(l => l.Contains("via localhost:" + origin.Port)); }), "forced site really went through the SOCKS server");
+                Check(await ConnectVia(proxyPort, "forced.example", origin.Port) == TlsEcho, "forced site still loads");
+                Check(client.Wait(() => { lock (remoteLog) return remoteLog.Any(l => l.Contains("via forced.example:" + origin.Port)); }), "forced site really went through the SOCKS server");
 
                 var remove = WaitFor(() => client.Must("Sites").FindFirst(TreeScope.Descendants,
                     new PropertyCondition(AutomationElement.HelpTextProperty, "Xóa khỏi danh sách")), "remove button");
                 ((InvokePattern)remove.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
                 Check(client.Wait(() => client.Text("ListCount") == "0" && client.El("EmptyHint") != null), "× removes the site; empty hint is back");
-                Check(!client.File("blocked.txt").Contains("localhost"), "removal saved to blocked.txt");
+                Check(!client.File("blocked.txt").Contains("forced.example"), "removal saved to blocked.txt");
 
                 client.Type("NewDomain", "corp.example");
                 client.Click("AddButton");
@@ -299,6 +303,34 @@ static partial class Tests
                 Check(boot.Wait(() => boot.FindWin() == null) && !boot.Proc.WaitForExit(1500), "--start --tray: X hides the window again, the app keeps running");
                 Check(await ConnectVia(proxyPort, "127.0.0.1", origin.Port) == TlsEcho, "--start --tray: proxy still works after X");
             }
+
+            // ---- a remote machine the app found by itself: used only after the user agrees ----
+            TcpListener offered = new TcpListener(System.Net.IPAddress.Parse("127.0.0.77"), 1080); // the app always looks on port 1080
+            offered.Start();
+            _ = Task.Run(async () => { try { while (true) { var c = await offered.AcceptTcpClientAsync(); _ = Core.HandleSocks(c); } } catch { } });
+            using (var ask = new App(exe, Path.Combine(root, "ask"), env: new System.Collections.Generic.Dictionary<string, string>
+                { ["SMARTPROXY_TAILSCALE_STATUS"] = Status(("stranger", "127.0.0.77", true)) }))
+            {
+                AutomationElement box() => ask.Win.FindFirst(TreeScope.Children, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Window));
+                void press(string id) => ((InvokePattern)WaitFor(box, "question").FindFirst(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.AutomationIdProperty, id)).GetCurrentPattern(InvokePattern.Pattern)).Invoke(); // 6 = Yes, 7 = No
+                ask.Toggle("SetProxy");
+                ask.Type("Port", proxyPort.ToString());
+                Check(ask.Wait(() => ask.Value("Addr") == "127.0.0.77:1080"), "found machine: address filled in");
+                ask.Click("ThemeButton");
+                Check(ask.Wait(() => ask.File("config.ini").Contains("theme=")) && !ask.File("config.ini").Contains("127.0.0.77"), "found machine: not saved before the user agrees");
+                ask.Click("ToggleButton");
+                press("7");
+                Check(ask.Wait(() => box() == null) && ask.Text("StatusText") == "Đang tắt", "found machine: 'No' leaves the app off");
+                ask.Click("ToggleButton");
+                press("6");
+                Check(ask.Wait(() => ask.Text("StatusText") == "Đang chạy") && ask.File("config.ini").Contains("127.0.0.77"), "found machine: 'Yes' starts and remembers it");
+                ask.Click("ToggleButton");
+                Check(ask.Wait(() => ask.Text("StatusText") == "Đang tắt"), "found machine: off again");
+                ask.Click("ToggleButton");
+                Check(ask.Wait(() => ask.Text("StatusText") == "Đang chạy"), "found machine: not asked twice");
+            }
+            offered.Stop();
 
             // ---- invalid input ----
             using (var bad = new App(exe, Path.Combine(root, "bad"),

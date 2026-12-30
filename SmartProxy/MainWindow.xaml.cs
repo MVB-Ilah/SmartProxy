@@ -154,6 +154,7 @@ namespace SmartProxy
             Show();
             WindowState = restoreState;
             Activate();
+            RefreshAutoStart(); // Windows may refuse the focus while another program is in use, and then Activated never fires
         }
 
         void ApplyTheme(bool toDark)
@@ -241,7 +242,7 @@ namespace SmartProxy
             System.Diagnostics.Process.Start(newer != null ? Updates.ReleasePage(newer) : Updates.LatestPage);
 
         void Folder_Click(object sender, RoutedEventArgs e) =>
-            System.Diagnostics.Process.Start("explorer.exe", "\"" + Core.Dir.TrimEnd('\\') + "\"");
+            System.Diagnostics.Process.Start(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + Core.Dir.TrimEnd('\\') + "\"");
 
         string otherAddr = ""; // the address box is shared: the other mode's value waits here
 
@@ -255,7 +256,7 @@ namespace SmartProxy
         void OnMode()
         {
             bool client = ClientMode.IsChecked == true;
-            var own = Core.OwnTailnetIp(Core.LocalIps()); // shown so the two machines' IPs don't get swapped
+            var own = Core.OwnTailnetIp(Core.TailscaleIps()); // shown so the two machines' IPs don't get swapped
             AddrLabel.Text = client ? "IP Tailscale của máy ở xa : cổng" + (own == null ? "" : $"  (máy này là {own}, không nhập IP này)")
                                     : "IP Tailscale của chính máy này : cổng" + (own == null ? "" : $"  (máy này là {own})");
             if (!client && own != null)
@@ -290,6 +291,20 @@ namespace SmartProxy
                 || (System.Net.IPAddress.TryParse(host, out var ip) && !System.Net.IPAddress.IsLoopback(ip) && Core.LocalIps().Contains(ip)));
         }
 
+        (string addr, string name) suggested; // found by the app, not yet accepted by the user
+
+        // Any machine in the tailnet (also one shared in by someone else) can offer SOCKS: the user decides who sees their traffic.
+        bool AcceptSuggested()
+        {
+            if (suggested.addr == null || Addr.Text.Trim() != suggested.addr) return true;
+            if (!IsVisible) ShowFromTray();
+            if (MessageBox.Show(this, $"Dùng \"{suggested.name}\" ({suggested.addr}) làm máy ở xa?\n\nApp tự tìm thấy máy này trong tailnet. "
+                    + "Các trang bị chặn sẽ đi qua máy đó, nên nó thấy tên trang và nội dung các trang HTTP không mã hóa. Chỉ đồng ý nếu đây là máy bạn tin.",
+                    "SmartProxy", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return false;
+            suggested = (null, null);
+            return true;
+        }
+
         async void FindServer()
         {
             if (!NeedsServer()) return;
@@ -303,8 +318,9 @@ namespace SmartProxy
                 Core.Log("Không thấy máy nào trong tailnet đang chạy chế độ Máy ở xa (cổng 1080). Bật nó trên máy ở xa, hoặc tự nhập địa chỉ.");
                 return;
             }
-            Addr.Text = found[0].ip + ":1080";
-            Core.Log("Tìm thấy máy ở xa: " + string.Join(", ", found.Select(f => $"{f.name} ({f.ip})")) + " -> dùng " + found[0].name);
+            suggested = (found[0].ip + ":1080", found[0].name);
+            Addr.Text = suggested.addr;
+            Core.Log("Tìm thấy máy ở xa: " + string.Join(", ", found.Select(f => $"{f.name} ({f.ip})")) + " -> đã điền " + found[0].name + ", app sẽ hỏi lại khi bật");
         }
 
         void SetRunning(bool on)
@@ -330,7 +346,7 @@ namespace SmartProxy
                 if (host.Length == 0) throw new ArgumentException("Hãy nhập địa chỉ.");
                 if (ServerMode.IsChecked == true)
                 {
-                    var serve = Core.ServeHost(host, Core.LocalIps());
+                    var serve = Core.ServeHost(host, Core.TailscaleIps());
                     if (serve != host)
                     {
                         Core.Log($"{host} là IP Tailscale của máy khác -> dùng IP Tailscale của máy này: {serve}");
@@ -341,6 +357,7 @@ namespace SmartProxy
                 else
                 {
                     Core.CheckSocksTarget(host, Core.LocalIps());
+                    if (!AcceptSuggested()) return;
                     var (up, bypass) = WinProxy.Current("127.0.0.1:" + Port.Text.Trim()); // read before Set replaces it
                     Core.SetUpstream(up, bypass);
                     if (Core.Upstream != null) Core.Log($"Mạng này ra Internet qua proxy {up}: kết nối thẳng sẽ đi qua proxy đó");
@@ -411,6 +428,7 @@ namespace SmartProxy
                 Core.Forced[d] = 0;
                 Core.SaveForced();
                 if (Core.Direct.TryRemove(d, out _)) Core.SaveDirect();
+                if (Core.StaysInside(d)) Core.Log(d + " là địa chỉ nội bộ nên vẫn luôn đi thẳng, không qua máy ở xa");
             }
             NewDomain.Clear();
             Poll();
@@ -471,7 +489,7 @@ namespace SmartProxy
             var lines = new List<string>
             {
                 "mode=" + (ServerMode.IsChecked == true ? "server" : "client"),
-                "addr=" + Addr.Text.Trim(),
+                "addr=" + (Addr.Text.Trim() == suggested.addr ? "" : Addr.Text.Trim()), // not accepted yet: ask again next time
                 "port=" + Port.Text.Trim(),
                 "setproxy=" + (SetProxy.IsChecked == true ? "1" : "0"),
             };

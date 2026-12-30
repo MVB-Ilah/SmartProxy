@@ -8,6 +8,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace SmartProxy
@@ -34,6 +35,7 @@ namespace SmartProxy
         public static readonly ConcurrentDictionary<string, (IPAddress ip, DateTime when)> Rerouted = new ConcurrentDictionary<string, (IPAddress, DateTime)>();
         internal static Func<string, Task<IPAddress[]>> SystemDns = Dns.GetHostAddressesAsync;              // test hook
         internal static Func<string, Task<IPAddress[]>> PublicDns = h => QueryA(h, "1.1.1.1", 2000);        // test hook
+        internal static Func<string, Task<IPAddress[]>> ConnectDns = Dns.GetHostAddressesAsync;             // test hook
         internal static string SocksHost;
         internal static int SocksPort;
         static readonly object saveLock = new object();
@@ -162,10 +164,12 @@ namespace SmartProxy
             // the UI tests start the real exe: they hand it a fake status so it never probes the real tailnet
             var fake = Environment.GetEnvironmentVariable("SMARTPROXY_TAILSCALE_STATUS");
             if (fake != null) return fake;
-            var exe =Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Tailscale", "tailscale.exe");
+            // only the installed one: a bare "tailscale" would also run a tailscale.exe planted next to this app
+            var exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Tailscale", "tailscale.exe");
+            if (!File.Exists(exe)) return null;
             try
             {
-                var psi = new System.Diagnostics.ProcessStartInfo(File.Exists(exe) ? exe : "tailscale", "status --json")
+                var psi = new System.Diagnostics.ProcessStartInfo(exe, "status --json")
                 { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true, StandardOutputEncoding = Encoding.UTF8 };
                 using (var p = System.Diagnostics.Process.Start(psi))
                 {
@@ -235,9 +239,18 @@ namespace SmartProxy
         public static string OwnTailnetIp(IEnumerable<IPAddress> mine) =>
             mine.Where(IsTailnet).OrderBy(a => a.AddressFamily == AddressFamily.InterNetwork ? 0 : 1).FirstOrDefault()?.ToString();
 
-        public static IPAddress[] LocalIps() => System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
-            .Where(n => n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up)
+        static IEnumerable<System.Net.NetworkInformation.NetworkInterface> UpAdapters() =>
+            System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+                .Where(n => n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up);
+
+        public static IPAddress[] LocalIps() => UpAdapters()
             .SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(u => u.Address).ToArray();
+
+        // By adapter, not by range: some Internet providers hand out 100.64.0.0/10 addresses too, and there a
+        // SOCKS server without a password would be open to the provider's other customers.
+        public static IPAddress[] TailscaleIps() => UpAdapters()
+            .Where(n => (n.Name + " " + n.Description).IndexOf("Tailscale", StringComparison.OrdinalIgnoreCase) >= 0)
+            .SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(u => u.Address).Where(IsTailnet).ToArray();
 
         // ---------- network helpers ----------
 
@@ -251,7 +264,7 @@ namespace SmartProxy
             if (IPAddress.TryParse(host, out var literal)) addrs = new[] { literal };
             else
             {
-                var dns = Dns.GetHostAddressesAsync(host);
+                var dns = ConnectDns(host);
                 if (await Task.WhenAny(dns, deadline) != dns) throw new TimeoutException("connect timeout");
                 addrs = await dns;
                 if (addrs.Length == 0) throw new SocketException(11001); // host not found
@@ -348,16 +361,28 @@ namespace SmartProxy
             return buf;
         }
 
-        static async Task Pump(Stream from, Stream to)
+        static async Task Pump(Stream from, Stream to, Action seen = null)
         {
             var buf = new byte[65536];
             try
             {
                 int n;
                 while ((n = await from.ReadAsync(buf, 0, buf.Length)) > 0)
+                {
+                    seen?.Invoke();
                     await to.WriteAsync(buf, 0, n);
+                }
             }
             catch { }
+        }
+
+        // Pumps both ways until one side ends, or nothing has moved for IdleMs.
+        static async Task Relay(Stream a, Stream b)
+        {
+            var quiet = System.Diagnostics.Stopwatch.StartNew();
+            var ended = Task.WhenAny(Pump(a, b, quiet.Restart), Pump(b, a, quiet.Restart));
+            while (await Task.WhenAny(ended, Task.Delay(Math.Min(IdleMs, 60000))) != ended)
+                if (quiet.ElapsedMilliseconds >= IdleMs) return;
         }
 
         static int IndexOf(byte[] buf, int len, byte[] pat)
@@ -435,15 +460,47 @@ namespace SmartProxy
         }
 
         // What the remote mode must not open for the tailnet: this machine, its LAN, the company network, other tailnet machines.
-        // shortcut: goes by address range; an internal network numbered with public IPs is not recognized
+        // shortcut: goes by address range and by the subnets this machine sits on; an internal network numbered with public
+        // IPs behind a router, and the home router's own public IP, are not recognized (a Tailscale ACL can block those)
         internal static bool IsInternal(IPAddress ip)
         {
             if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
             var b = ip.GetAddressBytes();
-            return IsPrivate(ip) || IsTailnet(ip) || IPAddress.IsLoopback(ip) || ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal
-                   || ip.Equals(IPAddress.IPv6Any) || (b.Length == 4 && (b[0] == 0 || (b[0] == 169 && b[1] == 254)))
-                   || LocalIps().Contains(ip);
+            if (b.Length == 16)
+            {
+                // an IPv4 address carried in an IPv6 one: judge the IPv4 it leads to
+                if (SamePrefix(b, IPAddress.Parse("64:ff9b::").GetAddressBytes(), 96)) return IsInternal(new IPAddress(Slice(b, 12, 4))); // NAT64
+                if (b[0] == 0x20 && b[1] == 0x02) return IsInternal(new IPAddress(Slice(b, 2, 4)));                                      // 6to4
+                if ((b[0] & 0xE0) != 0x20) return true; // outside 2000::/3 nothing is public: loopback, link-local, private, Tailscale...
+            }
+            else if (IsPrivate(ip) || IsTailnet(ip) || IPAddress.IsLoopback(ip) || b[0] == 0 || (b[0] == 169 && b[1] == 254)) return true;
+            return UpAdapters().SelectMany(n => n.GetIPProperties().UnicastAddresses).Any(u => OnSubnet(b, u.Address.GetAddressBytes(), u.PrefixLength));
         }
+
+        // Devices at home have public IPv6 addresses, so a range check alone lets them through: same subnet = internal.
+        internal static bool OnSubnet(byte[] ip, byte[] own, int prefix)
+        {
+            if (ip.Length != own.Length) return false;
+            if (ip.Length == 16) prefix = 64;       // the size of an IPv6 LAN, also when DHCPv6 gave this machine a single /128
+            else if (prefix < 8) prefix = 32;       // no real subnet (some VPNs report 0): just this machine
+            return SamePrefix(ip, own, prefix);
+        }
+
+        static bool SamePrefix(byte[] a, byte[] b, int bits)
+        {
+            for (int i = 0; i < bits; i++)
+                if (((a[i / 8] ^ b[i / 8]) & (0x80 >> (i % 8))) != 0) return false;
+            return true;
+        }
+
+        // Sites that only exist on this network: detouring could not work, and would hand their name (or a plain-HTTP
+        // request with its cookies) to a machine elsewhere. Also a test hook: the fake sites are on localhost.
+        internal static Func<string, bool> StaysInside = host =>
+        {
+            if (IPAddress.TryParse(host, out var ip)) return IsInternal(ip);
+            var h = host.ToLowerInvariant().TrimEnd('.');
+            return !h.Contains(".") || new[] { ".local", ".localhost", ".lan", ".internal", ".home.arpa" }.Any(h.EndsWith);
+        };
 
         internal static Func<IPAddress, bool> ServeAllows = ip => !IsInternal(ip); // test hook: the fake sites are on loopback
 
@@ -460,8 +517,9 @@ namespace SmartProxy
         // shortcut: plain UDP to port 53; a network that blocks outside DNS defeats it, DoH would not
         internal static async Task<IPAddress[]> QueryA(string host, string server, int timeoutMs)
         {
-            var id = (ushort)new Random().Next(1, 65535);
-            var q = new List<byte> { (byte)(id >> 8), (byte)id, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 }; // recursion desired, 1 question
+            var id = new byte[2]; // unguessable, or a forged reply could be slipped in
+            using (var rng = System.Security.Cryptography.RandomNumberGenerator.Create()) rng.GetBytes(id);
+            var q = new List<byte> { id[0], id[1], 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 }; // recursion desired, 1 question
             foreach (var label in host.TrimEnd('.').Split('.'))
             {
                 var b = Encoding.ASCII.GetBytes(label);
@@ -542,7 +600,7 @@ namespace SmartProxy
 
         internal static async Task<(TcpClient conn, byte[] reply)> Pick(string host, int port, byte[] first)
         {
-            if (IsDirect(host)) return await Unblocked(host, (await OpenInside(host, port, first), new byte[0]));
+            if (IsDirect(host) || StaysInside(host)) return await Unblocked(host, (await OpenInside(host, port, first), new byte[0]));
             bool forced = IsForced(host);
             bool known = !forced && Blocked.TryGetValue(host, out var when) && DateTime.UtcNow - when <= Retest;
             if (!forced && !known)
@@ -686,28 +744,45 @@ namespace SmartProxy
 
         // ---------- server side (SOCKS5, CONNECT only, no auth: the tailnet is the access control) ----------
 
+        // One tailnet device must not be able to use up this machine: at most MaxServed connections, none of them stuck.
+        internal static int MaxServed = 512, HandshakeMs = 30000, IdleMs = 30 * 60000;
+        static int served;
+
+        static async Task<(byte cmd, string host, int port)> SocksRequest(Stream s)
+        {
+            var hello = await ReadExactly(s, 2);
+            await ReadExactly(s, hello[1]);
+            await s.WriteAsync(new byte[] { 5, 0 }, 0, 2);
+            var req = await ReadExactly(s, 4);
+            string host;
+            switch (req[3])
+            {
+                case 1: host = new IPAddress(await ReadExactly(s, 4)).ToString(); break;
+                case 3: host = Encoding.ASCII.GetString(await ReadExactly(s, (await ReadExactly(s, 1))[0])); break;
+                case 4: host = new IPAddress(await ReadExactly(s, 16)).ToString(); break;
+                default: throw new IOException("bad SOCKS address type");
+            }
+            var pb = await ReadExactly(s, 2);
+            return (req[1], host, pb[0] << 8 | pb[1]);
+        }
+
         internal static async Task HandleSocks(TcpClient c)
         {
             TcpClient up = null;
+            int now = Interlocked.Increment(ref served);
             try
             {
-                var s = c.GetStream();
-                var hello = await ReadExactly(s, 2);
-                await ReadExactly(s, hello[1]);
-                await s.WriteAsync(new byte[] { 5, 0 }, 0, 2);
-                var req = await ReadExactly(s, 4);
-                string host;
-                switch (req[3])
+                if (now > MaxServed)
                 {
-                    case 1: host = new IPAddress(await ReadExactly(s, 4)).ToString(); break;
-                    case 3: host = Encoding.ASCII.GetString(await ReadExactly(s, (await ReadExactly(s, 1))[0])); break;
-                    case 4: host = new IPAddress(await ReadExactly(s, 16)).ToString(); break;
-                    default: return;
+                    if (now == MaxServed + 1) Log($"Quá {MaxServed} kết nối cùng lúc, tạm từ chối kết nối mới");
+                    return;
                 }
-                var pb = await ReadExactly(s, 2);
-                int port = pb[0] << 8 | pb[1];
+                var s = c.GetStream();
+                var asked = SocksRequest(s);
+                if (await Task.WhenAny(asked, Task.Delay(HandshakeMs)) != asked) return;
+                var (cmd, host, port) = await asked;
                 var reply = new byte[] { 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
-                if (req[1] != 1) reply[1] = 7; // command not supported
+                if (cmd != 1) reply[1] = 7; // command not supported
                 else
                 {
                     try { up = await Connect(host, port, 10000, ServeAllows); }
@@ -722,11 +797,12 @@ namespace SmartProxy
                 if (up == null) return;
                 Log($"via {host}:{port}");
                 var us = up.GetStream();
-                await Task.WhenAny(Pump(s, us), Pump(us, s));
+                await Relay(s, us);
             }
             catch { }
             finally
             {
+                Interlocked.Decrement(ref served);
                 c.Close();
                 up?.Close();
             }

@@ -8,10 +8,13 @@ Then set the Windows proxy to 127.0.0.1:8899.
 import argparse
 import asyncio
 import ipaddress
+import os
 import pathlib
-import random
+import secrets
+import shutil
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -31,6 +34,10 @@ SOCKS = None          # (host, port) of the SOCKS5 server
 # A VPN's DNS may answer with an internal IP that this VPN can't reach; the public answer often works.
 rerouted = {}         # host -> (public IP, time it was found to work)
 PRIVATE = [ipaddress.ip_network(n) for n in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7')]
+MAX_SERVED = 512      # --serve: connections at once, so one tailnet device can't use up this machine
+HANDSHAKE = 30        # --serve: seconds a client gets to say where it wants to go
+IDLE = 30 * 60        # --serve: a connection on which nothing moved for this many seconds is closed
+served = 0
 on_log = lambda line: print(line, flush=True)  # the GUI swaps this out
 _save_lock = threading.Lock()
 
@@ -82,15 +89,31 @@ def hostport(s, default):
     return host.strip('[]'), int(port)
 
 
-async def pipe(r, w):
+async def pipe(r, w, seen=lambda: None):
     try:
         while data := await r.read(65536):
+            seen()
             w.write(data)
             await w.drain()
     except Exception:
         pass
     finally:
         w.close()
+
+
+async def relay(cr, cw, ur, uw):
+    """Pipe both ways until both sides end, or nothing has moved for IDLE seconds."""
+    last = time.monotonic()
+
+    def seen():
+        nonlocal last
+        last = time.monotonic()
+    both = asyncio.gather(pipe(cr, uw, seen), pipe(ur, cw, seen))
+    while not (await asyncio.wait({both}, timeout=min(IDLE, 60)))[0]:
+        if time.monotonic() - last >= IDLE:
+            both.cancel()
+            await asyncio.gather(both, return_exceptions=True)
+            return
 
 
 async def open_direct(host, port):
@@ -141,13 +164,42 @@ def is_private(ip):
     return any(ip in n for n in PRIVATE)
 
 
+def source_ip(ip):
+    """This machine's address towards ip, or None without a route. Connecting a UDP socket sends nothing."""
+    with socket.socket(socket.AF_INET6 if ip.version == 6 else socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect((str(ip), 9))
+            return ipaddress.ip_address(s.getsockname()[0])
+        except OSError:
+            return None
+
+
 def is_internal(ip):
     """What --serve must not open for the tailnet: this machine, its LAN, other tailnet machines.
-    shortcut: goes by address range; an internal network numbered with public IPs is not recognized"""
+    shortcut: goes by address range and by this machine's own IPv6 subnet; an internal network numbered with public
+    IPv4 addresses, and the home router's own public IP, are not recognized (a Tailscale ACL can block those)"""
     ip = ipaddress.ip_address(ip)
-    if ip.version == 6 and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
-    return not ip.is_global
+    if ip.version == 6:  # an IPv4 address carried in an IPv6 one: judge the IPv4 it leads to
+        inner = ip.ipv4_mapped or ip.sixtofour
+        if ip in ipaddress.ip_network('64:ff9b::/96'):  # NAT64
+            inner = ipaddress.ip_address(ip.packed[12:])
+        if inner:
+            return is_internal(inner)
+    if not ip.is_global or ip.is_multicast:
+        return True
+    # devices at home have public IPv6 addresses: the same /64 (the size of an IPv6 LAN) = internal
+    own = source_ip(ip)
+    return own is not None and (own == ip or ip.version == 6 and own.packed[:8] == ip.packed[:8])
+
+
+def stays_inside(host):
+    """Sites that only exist on this network: detouring could not work, and would hand their name (or a plain-HTTP
+    request with its cookies) to a machine elsewhere."""
+    try:
+        return is_internal(host)
+    except ValueError:
+        host = host.lower().rstrip('.')
+        return '.' not in host or host.endswith(('.local', '.localhost', '.lan', '.internal', '.home.arpa'))
 
 
 async def open_served(host, port):
@@ -157,26 +209,22 @@ async def open_served(host, port):
         raise PermissionError('internal address')
     for i, ip in enumerate(ips):
         try:
-            r, w = await asyncio.open_connection(ip, port)
+            return await asyncio.open_connection(ip, port)
         except OSError:
             if i == len(ips) - 1:
                 raise
-            continue
-        if w.get_extra_info('sockname')[0] == w.get_extra_info('peername')[0]:
-            w.close()
-            raise PermissionError('this machine')  # its own public IP
-        return r, w
 
 
 def query_a(host, server='1.1.1.1', timeout=2):
     # shortcut: plain UDP to port 53; a network that blocks outside DNS defeats it, DoH would not
-    qid = random.randrange(1, 65535)
+    qid = secrets.randbelow(65536)  # unguessable, or a forged reply could be slipped in
     q = struct.pack('>HHHHHH', qid, 0x0100, 1, 0, 0, 0)  # recursion desired, 1 question
     q += b''.join(bytes([len(l)]) + l for l in host.rstrip('.').encode().split(b'.')) + b'\0'
     q += struct.pack('>HH', 1, 1)  # type A, class IN
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.settimeout(timeout)
-        s.sendto(q, (server, 53))
+        s.connect((server, 53))  # only this server's replies are accepted
+        s.send(q)
         m = s.recv(4096)
     if len(m) < 12 or struct.unpack('>H', m[:2])[0] != qid:
         raise OSError('bad DNS reply')
@@ -238,7 +286,7 @@ async def try_public_ip(host, port, first):
 
 
 async def pick(host, port, first):
-    if in_list(direct, host):  # this network only; its name goes to no one else
+    if in_list(direct, host) or stays_inside(host):  # this network only; its name goes to no one else
         r, w = await open_direct(host, port)
         if first:
             w.write(first)
@@ -305,21 +353,32 @@ async def handle(cr, cw):
         cw.close()
 
 
+async def socks_request(cr, cw):
+    n = (await cr.readexactly(2))[1]
+    await cr.readexactly(n)
+    cw.write(b'\x05\x00')
+    _, cmd, _, atyp = await cr.readexactly(4)
+    if atyp == 1:
+        host = socket.inet_ntoa(await cr.readexactly(4))
+    elif atyp == 3:
+        host = (await cr.readexactly((await cr.readexactly(1))[0])).decode()
+    elif atyp == 4:
+        host = socket.inet_ntop(socket.AF_INET6, await cr.readexactly(16))
+    else:
+        raise OSError('bad SOCKS address type')
+    return cmd, host, struct.unpack('>H', await cr.readexactly(2))[0]
+
+
 async def socks_serve(cr, cw):
+    global served
+    served += 1
+    uw = None
     try:
-        n = (await cr.readexactly(2))[1]
-        await cr.readexactly(n)
-        cw.write(b'\x05\x00')
-        _, cmd, _, atyp = await cr.readexactly(4)
-        if atyp == 1:
-            host = socket.inet_ntoa(await cr.readexactly(4))
-        elif atyp == 3:
-            host = (await cr.readexactly((await cr.readexactly(1))[0])).decode()
-        elif atyp == 4:
-            host = socket.inet_ntop(socket.AF_INET6, await cr.readexactly(16))
-        else:
+        if served > MAX_SERVED:
+            if served == MAX_SERVED + 1:
+                log(f'over {MAX_SERVED} connections at once, refusing new ones for now')
             return
-        port = struct.unpack('>H', await cr.readexactly(2))[0]
+        cmd, host, port = await asyncio.wait_for(socks_request(cr, cw), HANDSHAKE)
         if cmd != 1:
             cw.write(b'\x05\x07\x00\x01' + bytes(6))
             return
@@ -334,20 +393,34 @@ async def socks_serve(cr, cw):
             return
         cw.write(b'\x05\x00\x00\x01' + bytes(6))
         log(f'via {host}:{port}')
-        await asyncio.gather(pipe(cr, uw), pipe(ur, cw))
+        await relay(cr, cw, ur, uw)
     except Exception:
         pass
     finally:
+        served -= 1
         cw.close()
+        if uw:
+            uw.close()
+
+
+def tailscale_ips():
+    """This machine's own Tailscale IPs, from Tailscale itself; empty if it isn't installed or running."""
+    if sys.platform == 'win32':  # full path: a bare name would also run a tailscale.exe planted in the current folder
+        exe = os.path.join(os.environ.get('ProgramW6432', r'C:\Program Files'), 'Tailscale', 'tailscale.exe')
+    else:
+        exe = shutil.which('tailscale') or '/Applications/Tailscale.app/Contents/MacOS/Tailscale'
+    try:
+        return subprocess.run([exe, 'ip'], capture_output=True, text=True, timeout=5).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return []
 
 
 def check_serve_addr(host):
-    # An open SOCKS server on a public IP gets abused within hours: only allow tailnet/loopback.
+    # An open SOCKS server on a public IP gets abused within hours: only allow tailnet/loopback. Not by address range:
+    # some Internet providers hand out 100.64.0.0/10 addresses too, and would open it to their other customers.
     ip = ipaddress.ip_address(host)
-    ok = ip.is_loopback or ip in ipaddress.ip_network('100.64.0.0/10') \
-        or ip in ipaddress.ip_network('fd7a:115c:a1e0::/48')
-    if not ok:
-        raise ValueError(f'SOCKS server must listen on this machine\'s Tailscale IP (100.x.y.z), not {host}')
+    if not ip.is_loopback and ip not in map(ipaddress.ip_address, tailscale_ips()):
+        raise ValueError(f'SOCKS server must listen on this machine\'s Tailscale IP (see "tailscale ip"; is Tailscale on?), not {host}')
 
 
 async def start_client(socks, listen):

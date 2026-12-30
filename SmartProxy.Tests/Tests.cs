@@ -13,12 +13,16 @@ using SmartProxy;
 
 static partial class Tests
 {
+    static readonly Func<string, bool> realStaysInside = Core.StaysInside; // Reset() swaps it out
+
     static int passed, failed;
+    static readonly Stopwatch sinceLast = Stopwatch.StartNew();
     static readonly List<string> failures = new List<string>();
 
     static void Check(bool ok, string name)
     {
-        Console.WriteLine((ok ? "  ok   " : "  FAIL ") + name);
+        Console.WriteLine((ok ? "  ok   " : "  FAIL ") + name + (sinceLast.ElapsedMilliseconds > 3000 ? $"  [{sinceLast.Elapsed.TotalSeconds:F1}s]" : "")); // slow steps show their time
+        sinceLast.Restart();
         if (ok) passed++; else { failed++; failures.Add(name); }
     }
 
@@ -110,6 +114,7 @@ static partial class Tests
         Core.Forced.Clear();
         Core.Direct.Clear();
         Core.ServeAllows = _ => true; // the fake sites are on loopback, which the remote mode refuses
+        Core.StaysInside = _ => false; // ...and which never detours
         Core.Retest = TimeSpan.FromMinutes(30);
         Core.OpenDirect = (h, p) => Core.Connect(h, p, Core.TimeoutMs);
         Core.Rerouted.Clear();
@@ -135,6 +140,7 @@ static partial class Tests
         Check(Throws<ArgumentException>(() => Core.ServeHost("100.64.9.9", new[] { IPAddress.Parse("10.1.2.3") })),
               "serve host: no tailnet IP on this machine -> clear error");
         Check(Core.LocalIps().Contains(IPAddress.Loopback), "local IPs include loopback");
+        Check(Core.TailscaleIps().All(ip => Core.LocalIps().Contains(ip) && !IPAddress.IsLoopback(ip)), "Tailscale IPs: only from its own adapter (" + Core.TailscaleIps().Length + " here)");
         Check(Throws<ArgumentException>(() => Core.CheckSocksTarget("100.100.1.1", mine)), "client: this machine's own tailnet IP as SOCKS server refused");
         foreach (var ok in new[] { "100.64.9.9", "127.0.0.1", "my-server" })
             Check(!Throws<Exception>(() => Core.CheckSocksTarget(ok, mine)), $"client: SOCKS server \"{ok}\" allowed");
@@ -621,11 +627,13 @@ static partial class Tests
 
     static int FreePort()
     {
-        var l = new TcpListener(IPAddress.Loopback, 0);
-        l.Start();
-        int p = ((IPEndPoint)l.LocalEndpoint).Port;
-        l.Stop();
-        return p;
+        // below the range Windows hands out by itself (49152+), or another connection could take it before the app does
+        while (true)
+        {
+            int p = 20000 + (int)(BitConverter.ToUInt32(Guid.NewGuid().ToByteArray(), 0) % 20000);
+            var l = new TcpListener(IPAddress.Loopback, p);
+            try { l.Start(); l.Stop(); return p; } catch (SocketException) { } // in use
+        }
     }
 
     // ---------------- HTTP front end ----------------
@@ -736,10 +744,80 @@ static partial class Tests
     static async Task SocksTests()
     {
         foreach (var ip in new[] { "10.1.2.3", "172.16.0.1", "192.168.1.1", "127.0.0.1", "127.9.9.9", "169.254.1.1", "0.0.0.0", "100.64.0.1",
-                                   "::1", "::", "fe80::1", "fd00::1", "fd7a:115c:a1e0::1", "::ffff:10.1.2.3", "::ffff:127.0.0.1" })
+                                   "::1", "::", "fe80::1", "fd00::1", "fd7a:115c:a1e0::1", "::ffff:10.1.2.3", "::ffff:127.0.0.1",
+                                   "64:ff9b::192.168.1.1", "2002:c0a8:101::1", "64:ff9b:1::1" })
             Check(Core.IsInternal(IPAddress.Parse(ip)), $"remote mode: {ip} is internal");
-        foreach (var ip in new[] { "8.8.8.8", "117.6.146.36", "172.32.0.1", "100.128.0.1", "2606:4700::1111" })
+        foreach (var ip in new[] { "8.8.8.8", "117.6.146.36", "172.32.0.1", "100.128.0.1", "2606:4700::1111", "64:ff9b::8.8.8.8" })
             Check(!Core.IsInternal(IPAddress.Parse(ip)), $"remote mode: {ip} is public");
+        bool on(string ip, string own, int prefix) => Core.OnSubnet(IPAddress.Parse(ip).GetAddressBytes(), IPAddress.Parse(own).GetAddressBytes(), prefix);
+        Check(on("2606:4700:1:2:aaaa::5", "2606:4700:1:2::9", 128) && !on("2606:4700:1:3::5", "2606:4700:1:2::9", 64), "same subnet: IPv6 by its /64, also with a /128 address");
+        Check(on("20.20.20.7", "20.20.20.1", 24) && !on("20.20.21.7", "20.20.20.1", 24), "same subnet: public IPv4 numbers used inside");
+        Check(on("8.8.4.4", "8.8.4.4", 0) && !on("8.8.8.8", "8.8.4.4", 0) && !on("8.8.8.8", "::1", 0), "same subnet: prefix 0 means only this machine");
+        // a neighbour of this machine's real public IPv6 address, if it has one (nothing is contacted)
+        var global6 = Core.LocalIps().Select(a => a.GetAddressBytes()).FirstOrDefault(b => b.Length == 16 && (b[0] & 0xE0) == 0x20);
+        if (global6 != null)
+        {
+            global6[15] ^= 0x55;
+            Check(Core.IsInternal(new IPAddress(global6)), "remote mode: another device in this machine's public IPv6 subnet is internal");
+        }
+        else Console.WriteLine("  (no public IPv6 here: neighbour check skipped)");
+
+        foreach (var h in new[] { "nas", "NAS.Local.", "router.lan", "x.internal", "pc.home.arpa", "localhost", "192.168.1.5", "::1", "100.64.0.1" })
+            Check(realStaysInside(h), $"never detours by itself: {h}");
+        foreach (var h in new[] { "example.com", "local.example.com", "mylan.vn", "8.8.8.8" })
+            Check(!realStaysInside(h), $"may detour: {h}");
+        Reset();
+        Core.StaysInside = realStaysInside;
+        Core.Forced["nas"] = 0;
+        var tried = new List<string>();
+        var asked = new List<string>();
+        Core.OpenDirect = Spy(tried, (h, p) => throw new TimeoutException("down"));
+        Core.PublicDns = h => { asked.Add(h); return Task.FromResult(new[] { IPAddress.Loopback }); };
+        using (var trap = new Fake(c => { lock (asked) asked.Add("tailnet"); return Task.CompletedTask; }))
+        {
+            Core.SocksHost = "127.0.0.1";
+            Core.SocksPort = trap.Port;
+            foreach (var h in new[] { "nas", "printer.local", "192.168.1.5" })
+                Check(await ThrowsAsync<TimeoutException>(() => Core.Pick(h, 80, Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\n\r\n"))), $"{h} down: fails here, no detour");
+        }
+        Check(tried.Count == 3 && asked.Count == 0, "...and neither the tailnet nor public DNS heard of them");
+        Reset();
+
+        int oldMax = Core.MaxServed, oldHs = Core.HandshakeMs, oldIdle = Core.IdleMs;
+        try
+        {
+            using (var echo = new Fake(Echo))
+            using (var socks = Server.StartSocks("127.0.0.1", 0))
+            {
+                Core.HandshakeMs = 300;
+                using (var mute = new TcpClient("127.0.0.1", socks.Port))
+                    Check(await ReadAll(mute.GetStream(), 3000) == "", "limits: a client that says nothing is dropped");
+                Core.HandshakeMs = 30000;
+
+                Core.IdleMs = 500;
+                await SocksRequest(socks.Port, 1, new byte[] { 1, 127, 0, 0, 1 }, echo.Port);
+                var es = lastSocks.GetStream();
+                int echoed = 0;
+                for (int i = 0; i < 6; i++) { es.WriteByte(7); echoed += es.ReadByte() == 7 ? 1 : 0; await Task.Delay(200); }
+                Check(echoed == 6, "limits: a busy connection outlives the idle limit");
+                Check(await ReadAll(es, 3000) == "", "limits: a quiet one is closed");
+                lastSocks.Close();
+                await Task.Delay(200);
+
+                Core.IdleMs = 60000;
+                Core.MaxServed = 1;
+                var one = await SocksRequest(socks.Port, 1, new byte[] { 1, 127, 0, 0, 1 }, echo.Port);
+                var holder = lastSocks;
+                using (var two = new TcpClient("127.0.0.1", socks.Port))
+                    Check(one.Length == 10 && one[1] == 0 && await ReadAll(two.GetStream(), 3000) == "", "limits: one connection too many is refused");
+                holder.Close();
+                await Task.Delay(300);
+                one = await SocksRequest(socks.Port, 1, new byte[] { 1, 127, 0, 0, 1 }, echo.Port);
+                Check(one.Length == 10 && one[1] == 0, "limits: the place is free again afterwards");
+                lastSocks.Close();
+            }
+        }
+        finally { Core.MaxServed = oldMax; Core.HandshakeMs = oldHs; Core.IdleMs = oldIdle; }
 
         var realRule = Core.ServeAllows; // Reset() swaps it out
         Core.ServeAllows = ip => !Core.IsInternal(ip);

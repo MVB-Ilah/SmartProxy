@@ -16,7 +16,7 @@ Copy **`dist\SmartProxy.exe`** (khoảng 50 KB) vào một thư mục riêng tr�
 
 **Máy bị chặn**:
 1. Chọn "Máy bị chặn".
-2. Nhập địa chỉ ở trên.
+2. Nhập địa chỉ ở trên. Nếu để trống, app tự tìm trong tailnet và điền sẵn. Khi bật, app hỏi lại trước khi dùng máy tự tìm thấy: chỉ đồng ý nếu đó là máy bạn tin.
 3. Bấm **Bật**.
 
 Khi bật, app tự đặt proxy cho Windows. Khi bấm Tắt, hoặc chọn Thoát ở icon khay hệ thống, app trả lại cài đặt proxy như cũ.
@@ -27,7 +27,7 @@ Khi bật, app tự đặt proxy cho Windows. Khi bấm Tắt, hoặc chọn Tho
 
 **Tự chạy khi khởi động máy:** bật công tắc "Tự chạy khi khởi động Windows" trong app. Mỗi lần đăng nhập Windows, app tự bật proxy và chỉ nằm ở khay hệ thống, không hiện cửa sổ. App ghi vào `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, nên không cần quyền admin. Nếu bạn chuyển exe sang chỗ khác, công tắc sẽ hiện tắt: bật lại là app cập nhật đường dẫn mới. Nếu bạn tắt SmartProxy trong Task Manager (tab Khởi động), công tắc trong app cũng hiện tắt. App đọc lại trạng thái này mỗi khi cửa sổ được mở lên. Bật công tắc trong app sẽ gỡ trạng thái tắt trong Task Manager. Nếu trước đây bạn đã tạo shortcut trong `shell:startup`, hãy xóa shortcut đó đi. Dòng lệnh tương ứng là `SmartProxy.exe --start --tray`.
 
-App chỉ cho phép SOCKS server lắng nghe trên IP Tailscale. Nhờ vậy người ngoài internet không dùng ké được.
+App chỉ cho phép SOCKS server lắng nghe trên IP Tailscale của chính máy đó (lấy từ card mạng Tailscale). Nhờ vậy người ngoài internet không dùng ké được. SOCKS không có mật khẩu, nên mọi thiết bị trong tailnet đều dùng được: hãy dùng Access controls của Tailscale để chỉ cho máy của bạn vào cổng 1080. Máy ở xa nhận tối đa 512 kết nối cùng lúc và đóng kết nối không có dữ liệu trong 30 phút.
 
 ## Các file app tạo cạnh SmartProxy.exe
 
@@ -47,6 +47,8 @@ File .exe chỉ chạy trên Windows. Trên Linux, dùng bản Python có sẵn.
 python3 smartproxy.py --serve 100.101.102.103:1080
 ```
 
+Bản Python hỏi lệnh `tailscale ip` để chắc địa chỉ này là IP Tailscale của máy, nên Tailscale phải đang bật.
+
 ## Cách app quyết định
 
 - Với mỗi trang, app thử đi thẳng trước. Trang bị coi là chặn khi: không kết nối được, bị ngắt kết nối, không trả lời trong 4 giây, hoặc trả về thứ không phải TLS (trang chặn của nhà mạng).
@@ -57,8 +59,8 @@ python3 smartproxy.py --serve 100.101.102.103:1080
 
 App đi vòng qua lớp chặn web, nên hãy hỏi bộ phận IT trước khi dùng trên máy hoặc mạng công ty. App có hai lớp bảo vệ, bản Python cũng có:
 
-- **Danh sách không đi vòng (`direct.txt`):** app chỉ mở các trang này qua mạng hiện tại (kể cả proxy của mạng). Trang lỗi thì báo lỗi, app không gửi tên miền tới máy ở xa hay DNS công cộng 1.1.1.1. Danh sách này thắng `blocked.txt`. App không tự biết tên miền nào là nội bộ, nên bạn phải thêm tay, ví dụ `congty.local`. Đừng thêm trang đang cần DNS công cộng để vào được khi bật VPN.
-- **Chế độ Máy ở xa không mở địa chỉ nội bộ:** app từ chối mạng riêng (10.x, 172.16–31.x, 192.168.x), chính máy đó và các máy khác trong tailnet, kể cả khi tên miền trỏ về các địa chỉ này. Nhật ký ghi `TỪ CHỐI`. Nếu mạng nội bộ dùng dải IP công cộng thì app không nhận ra, nên vẫn không nên chạy chế độ này trên máy công ty.
+- **Danh sách không đi vòng (`direct.txt`):** app chỉ mở các trang này qua mạng hiện tại (kể cả proxy của mạng). Trang lỗi thì báo lỗi, app không gửi tên miền tới máy ở xa hay DNS công cộng 1.1.1.1. Danh sách này thắng `blocked.txt`. Một số địa chỉ tự động được coi như vậy, không cần thêm: IP nội bộ, tên không có dấu chấm (`nas`) và đuôi `.local`, `.localhost`, `.lan`, `.internal`, `.home.arpa`. Tên miền nội bộ khác (ví dụ `noibo.congty.vn`) thì bạn phải thêm tay. Đừng thêm trang đang cần DNS công cộng để vào được khi bật VPN.
+- **Chế độ Máy ở xa không mở địa chỉ nội bộ:** app từ chối mạng riêng (10.x, 172.16–31.x, 192.168.x), chính máy đó và các máy khác trong tailnet, kể cả khi tên miền trỏ về các địa chỉ này. Thiết bị cùng mạng con IPv6 với máy ở xa cũng bị từ chối, dù IP của nó là công cộng. Nhật ký ghi `TỪ CHỐI`. App không nhận ra mạng nội bộ dùng dải IP công cộng nằm sau router khác, và IP công cộng của chính router nhà bạn. Vì vậy vẫn không nên chạy chế độ này trên máy công ty.
 
 ## Nếu mất mạng sau khi app bị tắt đột ngột
 

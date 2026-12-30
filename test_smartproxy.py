@@ -1,4 +1,5 @@
 import asyncio
+import ipaddress
 import pathlib
 import tempfile
 import time
@@ -15,6 +16,12 @@ async def origin(r, w):
     else:
         w.write(b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' % len(data) + data)
     await w.drain()
+    w.close()
+
+
+async def sp_echo(r, w):
+    while data := await r.read(65536):
+        w.write(data)
     w.close()
 
 
@@ -55,7 +62,8 @@ class SmartProxyTest(unittest.IsolatedAsyncioTestCase):
         sp.direct.clear()
         sp.rerouted.clear()
         self.hooks = (sp.open_direct, sp.system_dns, sp.public_dns)
-        self.real_open_served = sp.open_served
+        self.real_open_served, self.real_stays_inside = sp.open_served, sp.stays_inside
+        sp.stays_inside = lambda host: False  # the fake sites are on localhost, which never detours
         sp.open_served = asyncio.open_connection  # the fake sites are on loopback, which --serve refuses
         sp.public_dns = answers()  # tests never query the real 1.1.1.1
         self.tmp = tempfile.TemporaryDirectory()
@@ -70,7 +78,7 @@ class SmartProxyTest(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         sp.open_direct, sp.system_dns, sp.public_dns = self.hooks
-        sp.open_served = self.real_open_served
+        sp.open_served, sp.stays_inside = self.real_open_served, self.real_stays_inside
         for s in self.servers:
             s.close()
         self.tmp.cleanup()
@@ -148,6 +156,63 @@ class SmartProxyTest(unittest.IsolatedAsyncioTestCase):
         finally:
             sp.open_socks = real
         self.assertEqual((calls, asked), (['www.corp.test'], []))
+
+    async def test_internal_sites_never_detour(self):
+        sp.stays_inside = self.real_stays_inside
+        sp.forced.add('nas')
+        calls, asked = [], []
+        sp.open_direct = failing_direct('nas', 'printer.local', '192.168.1.5', calls=calls)
+        sp.system_dns = answers('10.1.2.3')
+        sp.public_dns = answers('127.0.0.1', calls=asked)
+
+        async def no_socks(host, port):
+            raise AssertionError('must not use the tailnet')
+        real, sp.open_socks = sp.open_socks, no_socks
+        try:
+            for host in ('nas', 'printer.local', '192.168.1.5'):
+                with self.assertRaises(TimeoutError):
+                    await sp.pick(host, 80, b'GET / HTTP/1.1\r\n\r\n')
+        finally:
+            sp.open_socks = real
+        self.assertEqual((calls, asked), (['nas', 'printer.local', '192.168.1.5'], []))
+
+    async def test_serve_limits(self):
+        old = sp.MAX_SERVED, sp.HANDSHAKE, sp.IDLE
+        try:
+            sp.HANDSHAKE = 0.3
+            r, w = await asyncio.open_connection('127.0.0.1', self.socks_port)
+            self.assertEqual(await asyncio.wait_for(r.read(), 3), b'')  # says nothing: dropped
+            w.close()
+
+            sp.HANDSHAKE, sp.IDLE = 30, 0.5
+            echo_port = await self.start(sp_echo)
+            r, w = await asyncio.open_connection('127.0.0.1', self.socks_port)
+            w.write(b'\x05\x01\x00\x05\x01\x00\x01\x7f\x00\x00\x01' + echo_port.to_bytes(2, 'big'))
+            await r.readexactly(12)
+            for _ in range(6):  # busy for longer than IDLE: stays open
+                w.write(b'x')
+                self.assertEqual(await asyncio.wait_for(r.readexactly(1), 3), b'x')
+                await asyncio.sleep(0.2)
+            self.assertEqual(await asyncio.wait_for(r.read(), 3), b'')  # then quiet: closed
+            w.close()
+            await asyncio.sleep(0.1)
+            self.assertEqual(sp.served, 0)
+
+            sp.IDLE, sp.MAX_SERVED = 60, 1
+            r1, w1 = await asyncio.open_connection('127.0.0.1', self.socks_port)
+            w1.write(b'\x05\x01\x00')
+            self.assertEqual(await r1.readexactly(2), b'\x05\x00')
+            r2, w2 = await asyncio.open_connection('127.0.0.1', self.socks_port)
+            self.assertEqual(await asyncio.wait_for(r2.read(), 3), b'')  # one too many
+            w1.close()
+            w2.close()
+            await asyncio.sleep(0.1)
+            r3, w3 = await asyncio.open_connection('127.0.0.1', self.socks_port)
+            w3.write(b'\x05\x01\x00')
+            self.assertEqual(await asyncio.wait_for(r3.readexactly(2), 3), b'\x05\x00')  # the place is free again
+            w3.close()
+        finally:
+            sp.MAX_SERVED, sp.HANDSHAKE, sp.IDLE = old
 
     async def test_serve_refuses_internal_addresses(self):
         sp.open_served = self.real_open_served
@@ -233,11 +298,15 @@ class SmartProxyTest(unittest.IsolatedAsyncioTestCase):
 
 class HelpersTest(unittest.TestCase):
     def test_serve_addr_refuses_public(self):
-        for bad in ('0.0.0.0', '8.8.8.8', '192.168.1.5'):
-            with self.assertRaises(ValueError):
-                sp.check_serve_addr(bad)
-        sp.check_serve_addr('100.101.102.103')
-        sp.check_serve_addr('127.0.0.1')
+        real, sp.tailscale_ips = sp.tailscale_ips, lambda: ['100.101.102.103', 'fd7a:115c:a1e0::5']
+        try:
+            for bad in ('0.0.0.0', '8.8.8.8', '192.168.1.5', '100.64.0.1'):  # the last: in the range, but not Tailscale's
+                with self.assertRaises(ValueError):
+                    sp.check_serve_addr(bad)
+            for good in ('100.101.102.103', 'fd7a:115c:a1e0:0::5', '127.0.0.1'):
+                sp.check_serve_addr(good)
+        finally:
+            sp.tailscale_ips = real
 
     def test_forced_matches_subdomains(self):
         sp.forced.clear()
@@ -253,10 +322,26 @@ class HelpersTest(unittest.TestCase):
 
     def test_is_internal(self):
         for ip in ('10.1.2.3', '192.168.1.1', '127.0.0.1', '169.254.1.1', '0.0.0.0', '100.64.0.1', '::1', 'fe80::1',
-                   'fd7a:115c:a1e0::1', '::ffff:10.1.2.3'):
+                   'fd7a:115c:a1e0::1', '::ffff:10.1.2.3', '64:ff9b::192.168.1.1', '2002:c0a8:101::1'):
             self.assertTrue(sp.is_internal(ip), ip)
-        for ip in ('8.8.8.8', '117.6.146.36', '2606:4700::1111'):
+        for ip in ('8.8.8.8', '117.6.146.36', '2606:4700::1111', '64:ff9b::8.8.8.8'):
             self.assertFalse(sp.is_internal(ip), ip)
+
+    def test_same_public_subnet_is_internal(self):
+        real, sp.source_ip = sp.source_ip, lambda ip: ipaddress.ip_address('2606:4700:1:2::9' if ip.version == 6 else '8.8.4.4')
+        try:
+            for ip in ('2606:4700:1:2:aaaa::5', '2606:4700:1:2::9', '8.8.4.4'):
+                self.assertTrue(sp.is_internal(ip), ip)
+            for ip in ('2606:4700:1:3::5', '8.8.8.8'):
+                self.assertFalse(sp.is_internal(ip), ip)
+        finally:
+            sp.source_ip = real
+
+    def test_stays_inside(self):
+        for host in ('nas', 'NAS.Local.', 'router.lan', 'x.internal', 'pc.home.arpa', 'localhost', '192.168.1.5', '::1', '100.64.0.1'):
+            self.assertTrue(sp.stays_inside(host), host)
+        for host in ('example.com', 'local.example.com', 'mylan.vn', '8.8.8.8'):
+            self.assertFalse(sp.stays_inside(host), host)
 
     def test_parse_dns_reply(self):
         # a.b: CNAME to c.b (pointer-compressed names), then A 117.6.146.36 and A 1.2.3.4
